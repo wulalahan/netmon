@@ -1,0 +1,16 @@
+[package]
+name = "netmon-process"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+sysinfo = "0.30"
+log = "0.4"
+netmon-core = { path = "../netmon-core" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+] }

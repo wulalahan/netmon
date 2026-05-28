@@ -1,0 +1,7 @@
+[workspace]
+members = [
+    "netmon-core",
+    "netmon-process",
+    "netmon-gui",
+]
+resolver = "2"

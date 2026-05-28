@@ -1,0 +1,23 @@
+# NetMon 配置文件示例
+# 复制此文件为 config.toml 并修改配置
+
+# 刷新间隔（秒）
+refresh_interval = 1.0
+
+# 默认网络接口（留空则自动选择第一个）
+default_interface = ""
+
+# 是否自动启动捕获
+auto_start_capture = false
+
+# 日志级别: trace, debug, info, warn, error
+log_level = "info"
+
+# 显示选项
+[display]
+# 是否显示未知进程
+show_unknown_processes = true
+# 最大显示条目数
+max_display_entries = 100
+# 按流量排序（true: 降序, false: 升序）
+sort_by_traffic = true
