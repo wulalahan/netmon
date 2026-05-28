@@ -50,11 +50,12 @@ impl CastType {
     }
 }
 
-/// 顶层模式：按 IP 还是按进程
+/// 顶层模式：按 IP / 按进程 / DNS 缓存
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TopMode {
     ByIp,
     ByProcess,
+    DnsCache,
 }
 
 impl TopMode {
@@ -62,6 +63,7 @@ impl TopMode {
         match self {
             TopMode::ByIp => "按 IP",
             TopMode::ByProcess => "按进程",
+            TopMode::DnsCache => "主机名缓存",
         }
     }
 }
@@ -77,6 +79,8 @@ enum View {
     ProcessList,
     /// 按进程模式 · 第二级：某进程的所有会话明细
     ProcessDetail { pid: Option<u32>, name: Option<String> },
+    /// DNS 嗅探缓存
+    DnsCache,
 }
 
 /// 单个远端 IP 的聚合数据
@@ -136,6 +140,12 @@ struct AppState {
     proc_sort_col: ProcSortColumn,
     /// 进程列表的排序方向
     proc_sort_dir: SortDir,
+    /// 搜索关键字（匹配 IP / PID / 进程名 / 主机名）
+    search: String,
+    /// DNS 缓存表的排序列
+    dns_sort_col: DnsSortColumn,
+    /// DNS 缓存表的排序方向
+    dns_sort_dir: SortDir,
 }
 
 /// IP 列表可排序的列
@@ -149,6 +159,13 @@ enum SortColumn {
     PacketsSent,
     PacketsReceived,
     LastActivity,
+}
+
+/// DNS 缓存表可排序的列
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DnsSortColumn {
+    Ip,
+    Hostname,
 }
 
 /// 进程列表可排序的列
@@ -245,6 +262,9 @@ impl AppState {
             // 进程列表默认按进程名升序（稳定）
             proc_sort_col: ProcSortColumn::Name,
             proc_sort_dir: SortDir::Asc,
+            search: String::new(),
+            dns_sort_col: DnsSortColumn::Hostname,
+            dns_sort_dir: SortDir::Asc,
         }
     }
 
@@ -289,6 +309,9 @@ impl AppState {
 
         let stats = self.stats_collector.clone();
         let resolver = self.resolver.clone();
+        // Task 1：HostnameResolver 也要被抓包闭包持有，
+        // 这样 DNS 响应解出来的 A/AAAA 记录可以直接 push 进去
+        let host_resolver_arc = self.hostname_resolver.shareable();
 
         if let Some(capturer) = &mut self.capturer {
             // 同时在所有有 IP 的网卡上启动抓包
@@ -297,8 +320,6 @@ impl AppState {
                 // RwLock::read() 让所有抓包线程能并行查询 resolver，互不串行化
                 let (pid, app_name) = if let Ok(resolver_guard) = resolver.read() {
                     if let Some((pid, module)) = resolver_guard.resolve_process(&packet_info.flow_key) {
-                        // module 优先（svchost 下是服务名如 "Dnscache"）；
-                        // 否则回落到 sysinfo 给的进程文件名
                         let name = module.or_else(|| resolver_guard.pid_to_name(pid));
                         (Some(pid), name)
                     } else {
@@ -307,6 +328,33 @@ impl AppState {
                 } else {
                     (None, None)
                 };
+
+                // 主机名两路来源都写入 host_resolver_arc.set_authoritative：
+                //   - DNS 响应 A/AAAA 记录
+                //   - TLS ClientHello SNI 扩展
+                // 每条都打印一行 info 日志，方便从终端 / cargo run 时直接看到。
+                // UI 上的 "主机名缓存" tab 是常见观察渠道（release 子系统隐藏控制台）。
+                if !packet_info.dns_records.is_empty() {
+                    for rec in &packet_info.dns_records {
+                        log::info!("[DNS] {} -> {}", rec.name, rec.ip);
+                        host_resolver_arc.set_authoritative(rec.ip, rec.name.clone());
+                    }
+                }
+                if !packet_info.sni_hostnames.is_empty() {
+                    for rec in &packet_info.sni_hostnames {
+                        log::info!("[TLS SNI] {} -> {}", rec.name, rec.ip);
+                        host_resolver_arc.set_authoritative(rec.ip, rec.name.clone());
+                    }
+                }
+                // STUN SOFTWARE：典型来自 WebRTC 的 SDK 名（"WeChat/8.0" / "libnice" 等）
+                // 没有真实 DNS 域名时这是最有信息量的兜底
+                if !packet_info.stun_observations.is_empty() {
+                    for rec in &packet_info.stun_observations {
+                        log::info!("[STUN SOFTWARE] {} -> {}", rec.name, rec.ip);
+                        host_resolver_arc.set_authoritative(rec.ip, rec.name.clone());
+                    }
+                }
+
                 stats.process_packet(&packet_info, pid, app_name);
             });
 
@@ -435,7 +483,12 @@ pub struct NetMonApp {
 
 impl NetMonApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        env_logger::init();
+        // 默认到 info 级，让 "DNS 嗅探：xxx -> yyy" 这类日志在终端启动时直接可见
+        // (RUST_LOG 环境变量仍可覆盖)
+        env_logger::Builder::from_env(
+            env_logger::Env::default().default_filter_or("info"),
+        )
+        .init();
         configure_chinese_font(&cc.egui_ctx);
         Self { state: AppState::new() }
     }
@@ -482,6 +535,21 @@ fn configure_chinese_font(ctx: &egui::Context) {
     }
 
     ctx.set_fonts(fonts);
+}
+
+/// 应用协议显示：识别出协议时显示协议名；未识别 (OTHER) 时
+/// fallback 显示 "端口/L4"（如 "5223/TCP"），方便查漏补缺
+fn app_proto_label(key: &StatsKey, remote_port: Option<u16>) -> String {
+    use netmon_core::ApplicationProtocol;
+    if key.app_protocol != ApplicationProtocol::OTHER {
+        return format!("{}", key.app_protocol);
+    }
+    // OTHER 时显示远端端口（更有信息量）
+    if let Some(p) = remote_port {
+        return format!("?{}/{}", p, key.protocol);
+    }
+    // 没端口（ARP/ICMP）就显示 L4
+    format!("?{}", key.protocol)
 }
 
 /// 字节数 -> 人类可读
@@ -669,6 +737,34 @@ fn draw_pie_chart(ui: &mut egui::Ui, size: f32, values: &[(String, u64, egui::Co
     }
 }
 
+/// 把"标签 -> 数值"列表压缩成 top-N + "其它"
+/// (用于进程详情这种动辄上百个远端 IP 的场景，避免饼图与图例把会话表挤下去)
+///
+/// 修复闪烁：之前只在 len > n 时才排序，且排序无 tiebreaker。
+/// values 来自 HashMap.into_iter()，每帧顺序都不同；
+/// 不排序就直接拿来画饼图 -> 每帧扇区顺序变化 -> 视觉上疯狂闪烁。
+/// 现在 **总是** 先按 (值降序, 标签升序) 稳定排序，再按需截断。
+fn cap_top_n(
+    mut values: Vec<(String, u64, egui::Color32)>,
+    n: usize,
+) -> Vec<(String, u64, egui::Color32)> {
+    // 始终稳定排序：值降序为主，相等时按标签字母序兜底
+    values.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if values.len() <= n {
+        return values;
+    }
+    let mut head: Vec<_> = values.drain(..n).collect();
+    let rest_total: u64 = values.iter().map(|(_, v, _)| *v).sum();
+    if rest_total > 0 {
+        head.push((
+            format!("其它 ({} 项)", values.len()),
+            rest_total,
+            egui::Color32::from_gray(150),
+        ));
+    }
+    head
+}
+
 fn draw_pie_legend(ui: &mut egui::Ui, values: &[(String, u64, egui::Color32)]) {
     let total: u64 = values.iter().map(|(_, v, _)| *v).sum();
     ui.vertical(|ui| {
@@ -734,6 +830,7 @@ impl eframe::App for NetMonApp {
                     self.state.view = match self.state.top_mode {
                         TopMode::ByIp => View::IpList,
                         TopMode::ByProcess => View::ProcessList,
+                        TopMode::DnsCache => View::DnsCache,
                     };
                 }
 
@@ -793,20 +890,30 @@ impl eframe::App for NetMonApp {
 
             ui.separator();
 
-            // 顶层模式 tab
+            // 顶层模式 tab + 搜索框
             ui.horizontal(|ui| {
-                for mode in [TopMode::ByIp, TopMode::ByProcess] {
+                for mode in [TopMode::ByIp, TopMode::ByProcess, TopMode::DnsCache] {
                     if ui
                         .selectable_label(self.state.top_mode == mode, mode.label())
                         .clicked()
                     {
                         self.state.top_mode = mode;
-                        // 切换顶层模式时把视图也复位到对应一级
                         self.state.view = match mode {
                             TopMode::ByIp => View::IpList,
                             TopMode::ByProcess => View::ProcessList,
+                            TopMode::DnsCache => View::DnsCache,
                         };
                     }
+                }
+
+                ui.add_space(20.0);
+                ui.label("🔍 搜索:");
+                let edit = egui::TextEdit::singleline(&mut self.state.search)
+                    .hint_text("IP / PID / 进程名 / 主机名")
+                    .desired_width(280.0);
+                ui.add(edit);
+                if !self.state.search.is_empty() && ui.button("✕").clicked() {
+                    self.state.search.clear();
                 }
             });
 
@@ -822,6 +929,7 @@ impl eframe::App for NetMonApp {
                 View::ProcessDetail { pid, name } => {
                     self.render_process_detail(ui, &all_stats, pid, name.as_deref())
                 }
+                View::DnsCache => self.render_dns_cache(ui),
             }
         });
 
@@ -879,19 +987,63 @@ impl NetMonApp {
         let local_ips = self.state.current_local_ips();
         let aggregated = aggregate_by_remote(all_stats, &local_ips, self.state.cast_filter);
 
+        // 搜索：先建立 remote_ip → searchable-blob 索引（含远端 IP、关联进程名/PID）
+        // 然后过滤聚合后的列表。主机名在下面拿到后再拼进去。
+        let mut search_index: HashMap<IpAddr, Vec<String>> = HashMap::new();
+        let query = self.state.search.trim().to_lowercase();
+        if !query.is_empty() {
+            for (k, _, info) in all_stats {
+                if classify_pair(k.ip1, k.ip2) != self.state.cast_filter {
+                    continue;
+                }
+                let remote = pick_remote(k.ip1, k.ip2, &local_ips);
+                let bucket = search_index.entry(remote).or_default();
+                bucket.push(remote.to_string());
+                if let Some(p) = info.pid {
+                    bucket.push(p.to_string());
+                }
+                if let Some(n) = &info.name {
+                    bucket.push(n.to_lowercase());
+                }
+            }
+        }
+
         if aggregated.is_empty() {
             ui.label("暂无数据。");
             return;
         }
 
         // 给每行附加主机名（异步：拿不到时为 None，下次重绘再看）
-        let with_host: Vec<IpRow> = aggregated
+        let mut with_host: Vec<IpRow> = aggregated
             .into_iter()
             .map(|(ip, agg)| {
                 let host = self.state.hostname_resolver.get(ip);
                 (ip, host, agg)
             })
             .collect();
+
+        // 应用搜索过滤：主机名 + 已收集的 search_index
+        if !query.is_empty() {
+            with_host.retain(|(ip, host, _)| {
+                if let Some(h) = host {
+                    if h.to_lowercase().contains(&query) {
+                        return true;
+                    }
+                }
+                if let Some(blob) = search_index.get(ip) {
+                    for s in blob {
+                        if s.contains(&query) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            });
+            if with_host.is_empty() {
+                ui.label(format!("没有匹配 \"{}\" 的条目。", self.state.search));
+                return;
+            }
+        }
 
         // 按 IP 版本拆分
         let (mut v4, mut v6): (Vec<IpRow>, Vec<IpRow>) = with_host
@@ -1023,43 +1175,49 @@ impl NetMonApp {
             *by_port.entry(port_label).or_insert(0) += total;
         }
 
-        // 改动 4：颜色由标签哈希决定（稳定，不再每帧变化）
-        let mut app_values: Vec<(String, u64, egui::Color32)> = by_app
+        // 颜色由标签哈希决定（稳定，不再每帧变化）
+        let app_values_raw: Vec<(String, u64, egui::Color32)> = by_app
             .into_iter()
             .map(|(label, v)| {
                 let c = color_for_label(&label);
                 (label, v, c)
             })
             .collect();
-        // 排序仅为了显示顺序，不影响颜色（颜色已绑定到标签）
-        app_values.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        let mut port_values: Vec<(String, u64, egui::Color32)> = by_port
+        let port_values_raw: Vec<(String, u64, egui::Color32)> = by_port
             .into_iter()
             .map(|(label, v)| {
                 let c = color_for_label(&label);
                 (label, v, c)
             })
             .collect();
-        port_values.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.strong("按应用协议");
-                draw_pie_chart(ui, 220.0, &app_values);
-                ui.add_space(4.0);
-                draw_pie_legend(ui, &app_values);
+        // Task 2：top-N 聚合 + 固定高度滚动区，避免饼图区把会话表挤出屏幕
+        let app_values = cap_top_n(app_values_raw, 8);
+        let port_values = cap_top_n(port_values_raw, 8);
+
+        egui::ScrollArea::vertical()
+            .id_salt("ip_detail_charts")
+            .max_height(300.0)
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.strong("按应用协议");
+                        draw_pie_chart(ui, 220.0, &app_values);
+                        ui.add_space(4.0);
+                        draw_pie_legend(ui, &app_values);
+                    });
+
+                    ui.add_space(24.0);
+
+                    ui.vertical(|ui| {
+                        ui.strong("按协议 + 远端端口 (top 8)");
+                        draw_pie_chart(ui, 220.0, &port_values);
+                        ui.add_space(4.0);
+                        draw_pie_legend(ui, &port_values);
+                    });
+                });
             });
-
-            ui.add_space(24.0);
-
-            ui.vertical(|ui| {
-                ui.strong("按协议 + 远端端口");
-                draw_pie_chart(ui, 220.0, &port_values);
-                ui.add_space(4.0);
-                draw_pie_legend(ui, &port_values);
-            });
-        });
 
         ui.separator();
         ui.horizontal(|ui| {
@@ -1122,7 +1280,8 @@ impl NetMonApp {
 
                     for (key, s, port, proc_info) in &detail_rows {
                         ui.label(format!("{}", key.protocol));
-                        ui.label(format!("{}", key.app_protocol));
+                        // OTHER 时展示 "?端口/L4"，方便后续查漏补缺
+                        ui.label(app_proto_label(key, *port));
                         ui.label(match port {
                             Some(p) => format!("{}", p),
                             None => "-".to_string(),
@@ -1162,6 +1321,49 @@ impl NetMonApp {
             ui.label("暂无数据。");
             return;
         }
+
+        // 搜索过滤：匹配 PID / 进程名 / 该进程关联的远端 IP / 主机名
+        let query = self.state.search.trim().to_lowercase();
+        if !query.is_empty() {
+            // 预先按 pid 收集所属的远端 IP 与主机名
+            let local_ips = self.state.current_local_ips();
+            let mut proc_index: HashMap<Option<u32>, Vec<String>> = HashMap::new();
+            for (k, _, info) in all_stats {
+                let remote = pick_remote(k.ip1, k.ip2, &local_ips);
+                let bucket = proc_index.entry(info.pid).or_default();
+                bucket.push(remote.to_string());
+                if let Some(host) = self.state.hostname_resolver.get(remote) {
+                    bucket.push(host.to_lowercase());
+                }
+            }
+
+            rows.retain(|p| {
+                if let Some(pid) = p.pid {
+                    if pid.to_string().contains(&query) {
+                        return true;
+                    }
+                }
+                if let Some(n) = &p.name {
+                    if n.to_lowercase().contains(&query) {
+                        return true;
+                    }
+                }
+                if let Some(blob) = proc_index.get(&p.pid) {
+                    for s in blob {
+                        if s.contains(&query) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            });
+
+            if rows.is_empty() {
+                ui.label(format!("没有匹配 \"{}\" 的进程。", self.state.search));
+                return;
+            }
+        }
+
         sort_process_list(&mut rows, self.state.proc_sort_col, self.state.proc_sort_dir);
 
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1259,39 +1461,48 @@ impl NetMonApp {
             *by_remote.entry(format!("{}", remote)).or_insert(0) += total;
         }
 
-        let mut app_values: Vec<(String, u64, egui::Color32)> = by_app
+        let app_values_raw: Vec<(String, u64, egui::Color32)> = by_app
             .into_iter()
             .map(|(label, v)| {
                 let c = color_for_label(&label);
                 (label, v, c)
             })
             .collect();
-        app_values.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        let mut remote_values: Vec<(String, u64, egui::Color32)> = by_remote
+        let remote_values_raw: Vec<(String, u64, egui::Color32)> = by_remote
             .into_iter()
             .map(|(label, v)| {
                 let c = color_for_label(&label);
                 (label, v, c)
             })
             .collect();
-        remote_values.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.strong("按应用协议");
-                draw_pie_chart(ui, 220.0, &app_values);
-                ui.add_space(4.0);
-                draw_pie_legend(ui, &app_values);
+        // Task 2 修复：远端 IP 在某些进程下可能上百个，
+        // 直接把所有图例堆下来会把"会话明细"挤出屏幕。
+        // 解决：(a) 用 top-N 聚合，余下并入"其它"；(b) 整个饼图区固定高度可滚动
+        let app_values = cap_top_n(app_values_raw, 8);
+        let remote_values = cap_top_n(remote_values_raw, 8);
+
+        egui::ScrollArea::vertical()
+            .id_salt("proc_detail_charts")
+            .max_height(300.0)
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.strong("按应用协议");
+                        draw_pie_chart(ui, 220.0, &app_values);
+                        ui.add_space(4.0);
+                        draw_pie_legend(ui, &app_values);
+                    });
+                    ui.add_space(24.0);
+                    ui.vertical(|ui| {
+                        ui.strong("按远端 IP (top 8)");
+                        draw_pie_chart(ui, 220.0, &remote_values);
+                        ui.add_space(4.0);
+                        draw_pie_legend(ui, &remote_values);
+                    });
+                });
             });
-            ui.add_space(24.0);
-            ui.vertical(|ui| {
-                ui.strong("按远端 IP");
-                draw_pie_chart(ui, 220.0, &remote_values);
-                ui.add_space(4.0);
-                draw_pie_legend(ui, &remote_values);
-            });
-        });
 
         ui.separator();
         ui.horizontal(|ui| {
@@ -1353,7 +1564,7 @@ impl NetMonApp {
 
                     for (key, s, port, _proc) in &detail_rows {
                         ui.label(format!("{}", key.protocol));
-                        ui.label(format!("{}", key.app_protocol));
+                        ui.label(app_proto_label(key, *port));
                         ui.label(match port {
                             Some(p) => format!("{}", p),
                             None => "-".to_string(),
@@ -1369,6 +1580,117 @@ impl NetMonApp {
                     }
                 });
         });
+    }
+
+    /// 主机名缓存页：列出所有嗅探得到的 (ip → 主机名) 映射
+    /// 数据源：DNS 响应 (A/AAAA) + TLS ClientHello 的 SNI 扩展
+    fn render_dns_cache(&mut self, ui: &mut egui::Ui) {
+        let mut entries = self.state.hostname_resolver.authoritative_entries();
+        let total = entries.len();
+
+        ui.horizontal(|ui| {
+            ui.heading(format!("主机名缓存 · {} 条", total));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(format!(
+                    "当前排序：{} {}",
+                    match self.state.dns_sort_col {
+                        DnsSortColumn::Ip => "IP",
+                        DnsSortColumn::Hostname => "主机名",
+                    },
+                    match self.state.dns_sort_dir {
+                        SortDir::Asc => "▲",
+                        SortDir::Desc => "▼",
+                    }
+                ));
+            });
+        });
+        ui.label(
+            "数据源：① DNS 响应中的 A/AAAA 记录  \
+             ② TLS ClientHello 的 SNI 扩展（支持 TCP 分片重组）  \
+             ③ STUN SOFTWARE 属性（WebRTC 实时通信场景下的 SDK/应用名兜底）。",
+        );
+        ui.add_space(4.0);
+
+        // 搜索过滤
+        let query = self.state.search.trim().to_lowercase();
+        if !query.is_empty() {
+            entries.retain(|(ip, name)| {
+                ip.to_string().to_lowercase().contains(&query)
+                    || name.to_lowercase().contains(&query)
+            });
+        }
+
+        // 排序（始终附加 IP 字节序作为稳定 tiebreaker，避免 HashMap 顺序导致每帧抖动）
+        let dir = self.state.dns_sort_dir;
+        let col = self.state.dns_sort_col;
+        entries.sort_by(|a, b| {
+            let primary = match col {
+                DnsSortColumn::Ip => cmp_ip(&a.0, &b.0),
+                DnsSortColumn::Hostname => a.1.cmp(&b.1),
+            };
+            let primary = match dir {
+                SortDir::Asc => primary,
+                SortDir::Desc => primary.reverse(),
+            };
+            primary.then_with(|| cmp_ip(&a.0, &b.0))
+        });
+
+        if entries.is_empty() {
+            if total == 0 {
+                ui.label("暂无数据。开始抓包后，每次系统/应用发起 DNS 查询并收到响应时，对应的域名都会出现在这里。");
+            } else {
+                ui.label(format!("没有匹配 \"{}\" 的条目。", self.state.search));
+            }
+            return;
+        }
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::Grid::new("dns_cache_table")
+                .striped(true)
+                .spacing([14.0, 6.0])
+                .min_col_width(80.0)
+                .show(ui, |ui| {
+                    dns_sort_header(ui, "IP", DnsSortColumn::Ip,
+                        &mut self.state.dns_sort_col, &mut self.state.dns_sort_dir);
+                    dns_sort_header(ui, "主机名", DnsSortColumn::Hostname,
+                        &mut self.state.dns_sort_col, &mut self.state.dns_sort_dir);
+                    ui.end_row();
+
+                    for (ip, name) in &entries {
+                        ui.label(ip.to_string());
+                        ui.label(name);
+                        ui.end_row();
+                    }
+                });
+        });
+    }
+}
+
+/// DNS 表的可点击排序表头
+fn dns_sort_header(
+    ui: &mut egui::Ui,
+    label: &str,
+    col: DnsSortColumn,
+    cur_col: &mut DnsSortColumn,
+    cur_dir: &mut SortDir,
+) {
+    let arrow = if *cur_col == col {
+        match *cur_dir {
+            SortDir::Asc => " ▲",
+            SortDir::Desc => " ▼",
+        }
+    } else {
+        ""
+    };
+    let text = format!("{}{}", label, arrow);
+    let selected = *cur_col == col;
+    if ui.selectable_label(selected, egui::RichText::new(text).strong()).clicked() {
+        if *cur_col == col {
+            *cur_dir = cur_dir.toggle();
+        } else {
+            *cur_col = col;
+            *cur_dir = SortDir::Asc;
+        }
     }
 }
 

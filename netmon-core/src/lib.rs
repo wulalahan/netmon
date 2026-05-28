@@ -1,10 +1,15 @@
 pub mod models;
 pub mod capture;
 pub mod stats;
+pub mod dns;
+pub mod tls_sni;
+pub mod tls_reassembly;
+pub mod stun;
 
 pub use models::*;
 pub use capture::PacketCapturer;
 pub use stats::StatsCollector;
+pub use dns::DnsRecord;
 
 #[cfg(test)]
 mod tests {
@@ -59,6 +64,9 @@ mod tests {
             size: 100,
             is_incoming: false,
             timestamp: std::time::Instant::now(),
+            dns_records: Vec::new(),
+            sni_hostnames: Vec::new(),
+            stun_observations: Vec::new(),
         };
 
         collector.process_packet(&packet_info, Some(1234), Some("test_app".to_string()));
@@ -103,10 +111,16 @@ mod tests {
         collector.process_packet(&PacketInfo {
             flow_key: flow_out, size: 100, is_incoming: false,
             timestamp: std::time::Instant::now(),
+            dns_records: Vec::new(),
+            sni_hostnames: Vec::new(),
+            stun_observations: Vec::new(),
         }, None, None);
         collector.process_packet(&PacketInfo {
             flow_key: flow_in, size: 200, is_incoming: true,
             timestamp: std::time::Instant::now(),
+            dns_records: Vec::new(),
+            sni_hostnames: Vec::new(),
+            stun_observations: Vec::new(),
         }, None, None);
 
         // 两个方向必须聚合为同一条
@@ -139,6 +153,9 @@ mod tests {
                 size: 100,
                 is_incoming: false,
                 timestamp: std::time::Instant::now(),
+                dns_records: Vec::new(),
+                sni_hostnames: Vec::new(),
+                stun_observations: Vec::new(),
             },
             None,
             None,
@@ -150,6 +167,9 @@ mod tests {
                 size: 200,
                 is_incoming: false,
                 timestamp: std::time::Instant::now(),
+                dns_records: Vec::new(),
+                sni_hostnames: Vec::new(),
+                stun_observations: Vec::new(),
             },
             Some(1234),
             Some("chrome.exe".to_string()),
@@ -185,6 +205,9 @@ mod tests {
             size: 100,
             is_incoming: false,
             timestamp: std::time::Instant::now(),
+            dns_records: Vec::new(),
+            sni_hostnames: Vec::new(),
+            stun_observations: Vec::new(),
         };
 
         collector.process_packet(&packet_info1, None, None);
@@ -205,6 +228,9 @@ mod tests {
             size: 200,
             is_incoming: true,
             timestamp: std::time::Instant::now(),
+            dns_records: Vec::new(),
+            sni_hostnames: Vec::new(),
+            stun_observations: Vec::new(),
         };
 
         collector.process_packet(&packet_info2, None, None);

@@ -20,67 +20,111 @@ use std::thread;
 enum HostState {
     /// 已加入查询队列，结果未到
     Pending,
-    /// 查询成功且不等于 IP 字符串本身
+    /// 反向 DNS (getnameinfo) 拿到的名字
     Resolved(String),
+    /// DNS 嗅探（A/AAAA 响应）拿到的名字 —— 权威，优先级最高
+    Authoritative(String),
     /// 查不到 / 等于 IP 字符串 / 应跳过
     NoName,
 }
 
 pub struct HostnameResolver {
-    cache: Arc<DashMap<IpAddr, HostState>>,
+    inner: Arc<HostnameResolverInner>,
+}
+
+pub struct HostnameResolverInner {
+    cache: DashMap<IpAddr, HostState>,
     tx: Sender<IpAddr>,
 }
 
 impl HostnameResolver {
     pub fn new() -> Self {
-        let cache: Arc<DashMap<IpAddr, HostState>> = Arc::new(DashMap::new());
         let (tx, rx) = channel::<IpAddr>();
+        let inner = Arc::new(HostnameResolverInner {
+            cache: DashMap::new(),
+            tx,
+        });
 
-        let cache_clone = cache.clone();
+        let inner_clone = inner.clone();
         thread::spawn(move || {
             // 后台串行处理 DNS 查询
             while let Ok(ip) = rx.recv() {
-                // 双重保险：如果有人已经把它解析了，跳过
-                if let Some(entry) = cache_clone.get(&ip) {
+                if let Some(entry) = inner_clone.cache.get(&ip) {
                     if !matches!(entry.value(), HostState::Pending) {
                         continue;
                     }
                 }
 
                 let state = lookup_one(ip);
-                cache_clone.insert(ip, state);
+                // 在我们查询期间可能被 DNS 嗅探权威覆盖了，不要覆盖回去
+                let should_write = match inner_clone.cache.get(&ip) {
+                    Some(e) if matches!(e.value(), HostState::Authoritative(_)) => false,
+                    _ => true,
+                };
+                if should_write {
+                    inner_clone.cache.insert(ip, state);
+                }
             }
         });
 
-        Self { cache, tx }
+        Self { inner }
     }
 
-    /// 查询主机名。
-    /// - 缓存有结果：返回 Some(name)（不会返回 IP 字符串本身）
-    /// - 缓存无结果或正在查询：返回 None，并把 IP 入队后台查询
-    /// - 对组播/广播/未指定地址直接返回 None，不入队
+    /// 拿到可跨线程共享的句柄（用于把 DNS 嗅探结果从抓包线程注入）
+    pub fn shareable(&self) -> Arc<HostnameResolverInner> {
+        self.inner.clone()
+    }
+
+    pub fn get(&self, ip: IpAddr) -> Option<String> {
+        self.inner.get(ip)
+    }
+
+    /// 给 UI "DNS 缓存" 页用：列出所有 DNS 嗅探得到的 (ip, hostname) 对
+    pub fn authoritative_entries(&self) -> Vec<(IpAddr, String)> {
+        self.inner.authoritative_entries()
+    }
+}
+
+impl HostnameResolverInner {
+    /// 查询主机名（同 HostnameResolver::get）
     pub fn get(&self, ip: IpAddr) -> Option<String> {
         if should_skip(ip) {
             return None;
         }
         if let Some(entry) = self.cache.get(&ip) {
             return match entry.value() {
+                HostState::Authoritative(name) => Some(name.clone()),
                 HostState::Resolved(name) => Some(name.clone()),
                 _ => None,
             };
         }
-        // 未见过：插入 Pending 并入队
-        // 注意：use `.entry().or_insert_with()` 可避免和后台线程的竞态
-        self.cache
-            .entry(ip)
-            .or_insert_with(|| {
-                let _ = self.tx.send(ip);
-                HostState::Pending
-            });
+        self.cache.entry(ip).or_insert_with(|| {
+            let _ = self.tx.send(ip);
+            HostState::Pending
+        });
         None
     }
 
-    /// 已缓存的条目数（用于调试/状态显示）
+    /// 由 DNS 嗅探(A/AAAA 响应)注入的权威映射。
+    /// 优先级高于反向 DNS：即使 cache 里已有 Resolved 也覆盖。
+    pub fn set_authoritative(&self, ip: IpAddr, name: String) {
+        if should_skip(ip) || name.is_empty() {
+            return;
+        }
+        self.cache.insert(ip, HostState::Authoritative(name));
+    }
+
+    /// 导出所有 DNS 嗅探得到的 (ip, hostname) 对（用于 UI 展示 DNS 缓存）
+    pub fn authoritative_entries(&self) -> Vec<(IpAddr, String)> {
+        self.cache
+            .iter()
+            .filter_map(|e| match e.value() {
+                HostState::Authoritative(name) => Some((*e.key(), name.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[allow(dead_code)]
     pub fn cached_len(&self) -> usize {
         self.cache.len()

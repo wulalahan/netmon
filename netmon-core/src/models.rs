@@ -3,40 +3,93 @@ use std::fmt;
 use std::time::Instant;
 
 /// 应用层协议类型
+///
+/// 枚举值有意保留下划线 + 大写命名（如 NETBIOS_NS / WS_DISCOVERY），
+/// 与协议标准名一致；这里关闭 non_camel_case_types lint。
+#[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ApplicationProtocol {
-    HTTP,      // HTTP (端口80)
-    HTTPS,     // HTTPS (端口443)
-    DNS,       // DNS (端口53)
-    DHCP,      // DHCP (端口67/68)
-    MDNS,      // mDNS (端口5353)
-    SSH,       // SSH (端口22)
-    FTP,       // FTP (端口21)
-    SMTP,      // SMTP (端口25)
-    IMAP,      // IMAP (端口143)
-    POP3,      // POP3 (端口110)
-    TELNET,    // Telnet (端口23)
-    RDP,       // RDP (端口3389)
-    OTHER,     // 其他
+    HTTP,      // TCP 80
+    HTTPS,     // TCP 443
+    QUIC,      // UDP 443 (HTTP/3 / GQUIC)
+    DNS,       // UDP/TCP 53
+    DHCP,      // UDP 67/68
+    MDNS,      // UDP 5353
+    LLMNR,     // UDP 5355 (Win 本地名字解析)
+    SSDP,      // UDP 1900 (UPnP 发现)
+    NTP,       // UDP 123
+    SSH,       // TCP 22
+    FTP,       // TCP 21
+    SMTP,      // TCP 25
+    SMTPS,     // TCP 465
+    SUBMISSION,// TCP 587
+    IMAP,      // TCP 143
+    IMAPS,     // TCP 993
+    POP3,      // TCP 110
+    POP3S,     // TCP 995
+    TELNET,    // TCP 23
+    RDP,       // TCP 3389
+    SMB,       // TCP 445
+    NETBIOS_NS,// UDP 137
+    NETBIOS_DGM,// UDP 138
+    NETBIOS_SSN,// TCP 139
+    KERBEROS,  // TCP/UDP 88
+    LDAP,      // TCP 389
+    LDAPS,     // TCP 636
+    SNMP,      // UDP 161/162
+    MQTT,      // TCP 1883
+    MQTTS,     // TCP 8883
+    STUN,      // UDP 3478 (端口) 或任意端口的 STUN (内容指纹)
+    DTLS,      // 任意端口的 DTLS (内容指纹, WebRTC 中很常见)
+    WS_DISCOVERY, // UDP 3702
+    MYSQL,     // TCP 3306
+    POSTGRES,  // TCP 5432
+    REDIS,     // TCP 6379
+    OTHER,     // 未识别（UI 上 fallback 显示端口号）
 }
 
 impl fmt::Display for ApplicationProtocol {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ApplicationProtocol::HTTP => write!(f, "HTTP"),
-            ApplicationProtocol::HTTPS => write!(f, "HTTPS"),
-            ApplicationProtocol::DNS => write!(f, "DNS"),
-            ApplicationProtocol::DHCP => write!(f, "DHCP"),
-            ApplicationProtocol::MDNS => write!(f, "mDNS"),
-            ApplicationProtocol::SSH => write!(f, "SSH"),
-            ApplicationProtocol::FTP => write!(f, "FTP"),
-            ApplicationProtocol::SMTP => write!(f, "SMTP"),
-            ApplicationProtocol::IMAP => write!(f, "IMAP"),
-            ApplicationProtocol::POP3 => write!(f, "POP3"),
-            ApplicationProtocol::TELNET => write!(f, "Telnet"),
-            ApplicationProtocol::RDP => write!(f, "RDP"),
-            ApplicationProtocol::OTHER => write!(f, "Other"),
-        }
+        let s = match self {
+            ApplicationProtocol::HTTP => "HTTP",
+            ApplicationProtocol::HTTPS => "HTTPS",
+            ApplicationProtocol::QUIC => "QUIC",
+            ApplicationProtocol::DNS => "DNS",
+            ApplicationProtocol::DHCP => "DHCP",
+            ApplicationProtocol::MDNS => "mDNS",
+            ApplicationProtocol::LLMNR => "LLMNR",
+            ApplicationProtocol::SSDP => "SSDP",
+            ApplicationProtocol::NTP => "NTP",
+            ApplicationProtocol::SSH => "SSH",
+            ApplicationProtocol::FTP => "FTP",
+            ApplicationProtocol::SMTP => "SMTP",
+            ApplicationProtocol::SMTPS => "SMTPS",
+            ApplicationProtocol::SUBMISSION => "Submission",
+            ApplicationProtocol::IMAP => "IMAP",
+            ApplicationProtocol::IMAPS => "IMAPS",
+            ApplicationProtocol::POP3 => "POP3",
+            ApplicationProtocol::POP3S => "POP3S",
+            ApplicationProtocol::TELNET => "Telnet",
+            ApplicationProtocol::RDP => "RDP",
+            ApplicationProtocol::SMB => "SMB",
+            ApplicationProtocol::NETBIOS_NS => "NetBIOS-NS",
+            ApplicationProtocol::NETBIOS_DGM => "NetBIOS-DGM",
+            ApplicationProtocol::NETBIOS_SSN => "NetBIOS-SSN",
+            ApplicationProtocol::KERBEROS => "Kerberos",
+            ApplicationProtocol::LDAP => "LDAP",
+            ApplicationProtocol::LDAPS => "LDAPS",
+            ApplicationProtocol::SNMP => "SNMP",
+            ApplicationProtocol::MQTT => "MQTT",
+            ApplicationProtocol::MQTTS => "MQTTS",
+            ApplicationProtocol::STUN => "STUN",
+            ApplicationProtocol::DTLS => "DTLS",
+            ApplicationProtocol::WS_DISCOVERY => "WS-Discovery",
+            ApplicationProtocol::MYSQL => "MySQL",
+            ApplicationProtocol::POSTGRES => "PostgreSQL",
+            ApplicationProtocol::REDIS => "Redis",
+            ApplicationProtocol::OTHER => "Other",
+        };
+        write!(f, "{}", s)
     }
 }
 
@@ -189,4 +242,13 @@ pub struct PacketInfo {
     pub size: usize,
     pub is_incoming: bool,
     pub timestamp: std::time::Instant,
+    /// 如果是 DNS 响应包（UDP/TCP 53），这里携带解出的 A/AAAA 记录。
+    /// 普通包是空 Vec（不分配）。
+    pub dns_records: Vec<crate::dns::DnsRecord>,
+    /// 如果是 TLS ClientHello（任意 TCP 端口都试），这里携带 SNI 主机名 + 对端 IP。
+    /// 沿用 DnsRecord 结构 (name = SNI hostname, ip = 目的端 IP = 服务器)。
+    pub sni_hostnames: Vec<crate::dns::DnsRecord>,
+    /// 如果是 STUN 报文且含 SOFTWARE (0x8022) 属性，这里携带 SDK 名 + 发送端 IP。
+    /// (典型场景: WebRTC 媒体流；name 可能是 "WeChat/8.0" / "Google ICE Lite" 等)
+    pub stun_observations: Vec<crate::dns::DnsRecord>,
 }
