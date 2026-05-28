@@ -42,6 +42,13 @@ impl PacketCapturer {
         &self.interfaces
     }
 
+    /// 重新扫描系统网卡列表（用户点 "刷新网卡" 时调用）。
+    /// 注意：刷新只更新内部 `interfaces`；正在跑的抓包线程不受影响，
+    /// 但下一次 `start_capture_all` 会用新的列表。
+    pub fn refresh_interfaces(&mut self) {
+        self.interfaces = datalink::interfaces();
+    }
+
     /// 开始捕获数据包
     pub fn start_capture<F>(
         &mut self,

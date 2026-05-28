@@ -1,4 +1,12 @@
+// Release 构建下隐藏 Windows 的控制台窗口；debug 下保留以便看 log
+// (这是 Task 2 的修复：之前没有声明 windows_subsystem，cargo 默认按 console 子系统
+//  链接，在 Win 下双击启动时会弹一个黑色 cmd 窗口在 GUI 旁边)
+#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
+
+mod hostname;
+
 use eframe::egui;
+use hostname::HostnameResolver;
 use netmon_core::{
     PacketCapturer, PacketInfo, ProcessInfo, StatsCollector, StatsKey, TrafficStats,
 };
@@ -103,6 +111,8 @@ struct AppState {
     stats_collector: Arc<StatsCollector>,
     /// 解析器用 RwLock：抓包线程读并发，后台刷新线程写独占
     resolver: Arc<RwLock<PlatformResolver>>,
+    /// 主机名（反向 DNS）后台解析器
+    hostname_resolver: HostnameResolver,
     /// 所有可监控网卡（含友好标签）—— 启动后会全部并行抓包
     interfaces_info: Vec<InterfaceInfo>,
     /// 每个网卡的抓包启动结果（成功 / 失败原因）
@@ -131,6 +141,7 @@ struct AppState {
 /// IP 列表可排序的列
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SortColumn {
+    Host,
     RemoteIp,
     Flows,
     BytesSent,
@@ -218,6 +229,7 @@ impl AppState {
             capturer: Some(capturer),
             stats_collector: Arc::new(StatsCollector::new()),
             resolver,
+            hostname_resolver: HostnameResolver::new(),
             interfaces_info,
             capture_results: Vec::new(),
             is_capturing: false,
@@ -245,6 +257,31 @@ impl AppState {
             .collect()
     }
 
+    /// 重新扫描网卡（点 "刷新网卡" 按钮触发）。
+    /// 用户拔插网线、连接 Wi-Fi、启动 VPN/Hyper-V 虚拟网卡后调这个能看到新接口。
+    fn refresh_interfaces(&mut self) {
+        if let Some(capturer) = &mut self.capturer {
+            capturer.refresh_interfaces();
+            self.interfaces_info = capturer
+                .get_interfaces()
+                .iter()
+                .map(|i| {
+                    let ips: Vec<IpAddr> = i.ips.iter().map(|ipn| ipn.ip()).collect();
+                    InterfaceInfo {
+                        name: i.name.clone(),
+                        label: pretty_interface_label(&i.name, &i.description, &ips),
+                        ips,
+                    }
+                })
+                .collect();
+            log::info!(
+                "刷新网卡：共 {} 张接口，{} 张有 IP",
+                self.interfaces_info.len(),
+                self.interfaces_info.iter().filter(|i| !i.ips.is_empty()).count()
+            );
+        }
+    }
+
     fn start_capture(&mut self) {
         if self.is_capturing {
             return;
@@ -259,8 +296,10 @@ impl AppState {
                 // 这个闭包会被多张网卡的多个线程并发调用；
                 // RwLock::read() 让所有抓包线程能并行查询 resolver，互不串行化
                 let (pid, app_name) = if let Ok(resolver_guard) = resolver.read() {
-                    if let Some(pid) = resolver_guard.resolve_pid(&packet_info.flow_key) {
-                        let name = resolver_guard.pid_to_name(pid);
+                    if let Some((pid, module)) = resolver_guard.resolve_process(&packet_info.flow_key) {
+                        // module 优先（svchost 下是服务名如 "Dnscache"）；
+                        // 否则回落到 sysinfo 给的进程文件名
+                        let name = module.or_else(|| resolver_guard.pid_to_name(pid));
                         (Some(pid), name)
                     } else {
                         (None, None)
@@ -494,22 +533,31 @@ fn aggregate_by_remote(
 /// 关键点：除了主排序键，**总是**附加 "远端 IP 字符串" 作为稳定 tiebreaker；
 /// 这样即使主键数值相等，行的相对顺序也固定，UI 不会因为
 /// HashMap 迭代顺序的随机性而每帧上下闪动。
-fn sort_remote_list(list: &mut Vec<(IpAddr, RemoteAggregate)>, col: SortColumn, dir: SortDir) {
+/// 携带主机名的远端 IP 行：(remote_ip, 主机名(可能未解析), 聚合)
+type IpRow = (IpAddr, Option<String>, RemoteAggregate);
+
+fn sort_remote_list(list: &mut Vec<IpRow>, col: SortColumn, dir: SortDir) {
     use std::cmp::Ordering;
 
     list.sort_by(|a, b| {
         // 主键比较（始终按升序计算，最后用 dir 反转）
         let primary: Ordering = match col {
+            SortColumn::Host => {
+                // 未解析的主机名排到末尾；已解析的按字典序
+                let an = a.1.as_deref().unwrap_or("\u{FFFF}"); // 大字符兜底排到后面
+                let bn = b.1.as_deref().unwrap_or("\u{FFFF}");
+                an.cmp(bn)
+            }
             SortColumn::RemoteIp => cmp_ip(&a.0, &b.0),
-            SortColumn::Flows => a.1.flow_count.cmp(&b.1.flow_count),
-            SortColumn::BytesSent => a.1.bytes_sent.cmp(&b.1.bytes_sent),
-            SortColumn::BytesReceived => a.1.bytes_received.cmp(&b.1.bytes_received),
-            SortColumn::PacketsSent => a.1.packets_sent.cmp(&b.1.packets_sent),
-            SortColumn::PacketsReceived => a.1.packets_received.cmp(&b.1.packets_received),
+            SortColumn::Flows => a.2.flow_count.cmp(&b.2.flow_count),
+            SortColumn::BytesSent => a.2.bytes_sent.cmp(&b.2.bytes_sent),
+            SortColumn::BytesReceived => a.2.bytes_received.cmp(&b.2.bytes_received),
+            SortColumn::PacketsSent => a.2.packets_sent.cmp(&b.2.packets_sent),
+            SortColumn::PacketsReceived => a.2.packets_received.cmp(&b.2.packets_received),
             SortColumn::LastActivity => a
-                .1
+                .2
                 .last_activity_seconds_ago
-                .partial_cmp(&b.1.last_activity_seconds_ago)
+                .partial_cmp(&b.2.last_activity_seconds_ago)
                 .unwrap_or(Ordering::Equal),
         };
 
@@ -669,6 +717,18 @@ impl eframe::App for NetMonApp {
                     }
                 }
 
+                // Task 4：刷新网卡按钮。
+                // 只在未抓包时启用：抓包中刷新网卡列表也无法影响已经启动的抓包线程，
+                // 容易让用户误以为新插入的网卡也在被监控。
+                let refresh_btn = egui::Button::new("🔄 刷新网卡");
+                let refresh_resp = ui.add_enabled(!self.state.is_capturing, refresh_btn);
+                if refresh_resp.clicked() {
+                    self.state.refresh_interfaces();
+                }
+                if self.state.is_capturing {
+                    refresh_resp.on_hover_text("先停止抓包再刷新网卡");
+                }
+
                 if ui.button("清空统计").clicked() {
                     self.state.stats_collector.clear();
                     self.state.view = match self.state.top_mode {
@@ -824,12 +884,21 @@ impl NetMonApp {
             return;
         }
 
-        // 改动 3：按 IP 版本拆分
-        let (mut v4, mut v6): (Vec<_>, Vec<_>) = aggregated
+        // 给每行附加主机名（异步：拿不到时为 None，下次重绘再看）
+        let with_host: Vec<IpRow> = aggregated
             .into_iter()
-            .partition(|(ip, _)| matches!(ip, IpAddr::V4(_)));
+            .map(|(ip, agg)| {
+                let host = self.state.hostname_resolver.get(ip);
+                (ip, host, agg)
+            })
+            .collect();
 
-        // 改动 1 + 2：用户选择的列 + 稳定 tiebreaker 排序
+        // 按 IP 版本拆分
+        let (mut v4, mut v6): (Vec<IpRow>, Vec<IpRow>) = with_host
+            .into_iter()
+            .partition(|(ip, _, _)| matches!(ip, IpAddr::V4(_)));
+
+        // 用户选择的列 + 稳定 tiebreaker 排序
         sort_remote_list(&mut v4, self.state.sort_col, self.state.sort_dir);
         sort_remote_list(&mut v6, self.state.sort_col, self.state.sort_dir);
 
@@ -845,7 +914,7 @@ impl NetMonApp {
         &mut self,
         ui: &mut egui::Ui,
         label: &str,
-        rows: &[(IpAddr, RemoteAggregate)],
+        rows: &[IpRow],
         grid_id: &str,
     ) {
         let header = format!("{} ({} 条)", label, rows.len());
@@ -863,7 +932,9 @@ impl NetMonApp {
                     .spacing([12.0, 6.0])
                     .min_col_width(80.0)
                     .show(ui, |ui| {
-                        // 可点击表头
+                        // 新增：主机列（首列）
+                        sort_header(ui, "主机", SortColumn::Host,
+                            &mut self.state.sort_col, &mut self.state.sort_dir);
                         sort_header(ui, "远端 IP", SortColumn::RemoteIp,
                             &mut self.state.sort_col, &mut self.state.sort_dir);
                         sort_header(ui, "会话数", SortColumn::Flows,
@@ -881,7 +952,9 @@ impl NetMonApp {
                         ui.strong("操作");
                         ui.end_row();
 
-                        for (remote, agg) in rows {
+                        for (remote, host, agg) in rows {
+                            // 主机：未解析显示 "..."；解析失败显示 "-"
+                            ui.label(host.as_deref().unwrap_or("…"));
                             ui.label(format!("{}", remote));
                             ui.label(format!("{}", agg.flow_count));
                             ui.label(format_bytes(agg.bytes_sent));
@@ -1396,6 +1469,7 @@ fn sort_detail_list(
 /// 排序列的中文标签
 fn sort_column_label(col: SortColumn) -> &'static str {
     match col {
+        SortColumn::Host => "主机",
         SortColumn::RemoteIp => "远端 IP",
         SortColumn::Flows => "会话数",
         SortColumn::BytesSent => "发送字节",
@@ -1431,7 +1505,9 @@ fn sort_header(
             *cur_col = col;
             // 切换到新列时，数值列默认降序更有用，IP/活动时间默认升序
             *cur_dir = match col {
-                SortColumn::RemoteIp | SortColumn::LastActivity => SortDir::Asc,
+                SortColumn::Host | SortColumn::RemoteIp | SortColumn::LastActivity => {
+                    SortDir::Asc
+                }
                 _ => SortDir::Desc,
             };
         }
