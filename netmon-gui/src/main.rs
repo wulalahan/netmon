@@ -74,6 +74,55 @@ struct AppState {
     view: View,
     /// 当前选中的传输类别 tab
     cast_filter: CastType,
+    /// IP 列表的排序列
+    sort_col: SortColumn,
+    /// IP 列表的排序方向
+    sort_dir: SortDir,
+    /// 详情页 "会话明细" 表的排序列
+    detail_sort_col: DetailSortColumn,
+    /// 详情页 "会话明细" 表的排序方向
+    detail_sort_dir: SortDir,
+}
+
+/// IP 列表可排序的列
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortColumn {
+    RemoteIp,
+    Flows,
+    BytesSent,
+    BytesReceived,
+    PacketsSent,
+    PacketsReceived,
+    LastActivity,
+}
+
+/// 详情页 "会话明细" 表可排序的列
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetailSortColumn {
+    Protocol,
+    AppProtocol,
+    RemotePort,
+    Process,
+    BytesSent,
+    BytesReceived,
+    PacketsSent,
+    PacketsReceived,
+    LastActivity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortDir {
+    Asc,
+    Desc,
+}
+
+impl SortDir {
+    fn toggle(self) -> Self {
+        match self {
+            SortDir::Asc => SortDir::Desc,
+            SortDir::Desc => SortDir::Asc,
+        }
+    }
 }
 
 impl AppState {
@@ -110,6 +159,12 @@ impl AppState {
             refresh_interval: 1.0,
             view: View::IpList,
             cast_filter: CastType::Unicast,
+            // 默认按远端 IP 升序：稳定排序，不会因为流量变化而每帧重排
+            sort_col: SortColumn::RemoteIp,
+            sort_dir: SortDir::Asc,
+            // 详情页默认按协议升序，同样是稳定排序
+            detail_sort_col: DetailSortColumn::Protocol,
+            detail_sort_dir: SortDir::Asc,
         }
     }
 
@@ -342,7 +397,7 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// 按远端 IP 聚合（先按 cast 过滤）
+/// 按远端 IP 聚合（先按 cast 过滤）。返回未排序的结果，由调用方决定排序方式。
 fn aggregate_by_remote(
     stats: &[(StatsKey, TrafficStats)],
     local_ips: &[IpAddr],
@@ -368,13 +423,52 @@ fn aggregate_by_remote(
         }
     }
 
-    let mut result: Vec<_> = map.into_iter().collect();
-    result.sort_by(|a, b| {
-        let total_a = a.1.bytes_sent + a.1.bytes_received;
-        let total_b = b.1.bytes_sent + b.1.bytes_received;
-        total_b.cmp(&total_a)
+    map.into_iter().collect()
+}
+
+/// 对聚合结果按用户选择的列 / 方向排序。
+///
+/// 关键点：除了主排序键，**总是**附加 "远端 IP 字符串" 作为稳定 tiebreaker；
+/// 这样即使主键数值相等，行的相对顺序也固定，UI 不会因为
+/// HashMap 迭代顺序的随机性而每帧上下闪动。
+fn sort_remote_list(list: &mut Vec<(IpAddr, RemoteAggregate)>, col: SortColumn, dir: SortDir) {
+    use std::cmp::Ordering;
+
+    list.sort_by(|a, b| {
+        // 主键比较（始终按升序计算，最后用 dir 反转）
+        let primary: Ordering = match col {
+            SortColumn::RemoteIp => cmp_ip(&a.0, &b.0),
+            SortColumn::Flows => a.1.flow_count.cmp(&b.1.flow_count),
+            SortColumn::BytesSent => a.1.bytes_sent.cmp(&b.1.bytes_sent),
+            SortColumn::BytesReceived => a.1.bytes_received.cmp(&b.1.bytes_received),
+            SortColumn::PacketsSent => a.1.packets_sent.cmp(&b.1.packets_sent),
+            SortColumn::PacketsReceived => a.1.packets_received.cmp(&b.1.packets_received),
+            SortColumn::LastActivity => a
+                .1
+                .last_activity_seconds_ago
+                .partial_cmp(&b.1.last_activity_seconds_ago)
+                .unwrap_or(Ordering::Equal),
+        };
+
+        let primary = match dir {
+            SortDir::Asc => primary,
+            SortDir::Desc => primary.reverse(),
+        };
+
+        // 稳定 tiebreaker：始终按远端 IP 升序
+        primary.then_with(|| cmp_ip(&a.0, &b.0))
     });
-    result
+}
+
+/// IpAddr 的排序：先按版本（IPv4 < IPv6），再按字节序
+fn cmp_ip(a: &IpAddr, b: &IpAddr) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (IpAddr::V4(x), IpAddr::V4(y)) => x.octets().cmp(&y.octets()),
+        (IpAddr::V6(x), IpAddr::V6(y)) => x.octets().cmp(&y.octets()),
+        (IpAddr::V4(_), IpAddr::V6(_)) => Ordering::Less,
+        (IpAddr::V6(_), IpAddr::V4(_)) => Ordering::Greater,
+    }
 }
 
 /// 调色板
@@ -574,7 +668,7 @@ impl NetMonApp {
 
     /// 第一级：按远端 IP 显示
     fn render_ip_list(&mut self, ui: &mut egui::Ui, all_stats: &[(StatsKey, TrafficStats)]) {
-        // 改动 3：单播/组播/广播 tab
+        // 单播/组播/广播 tab
         self.render_cast_tabs(ui, all_stats);
         ui.separator();
 
@@ -582,7 +676,19 @@ impl NetMonApp {
             "实时流量统计 · {} · 远端 IP",
             self.state.cast_filter.label()
         ));
-        ui.label("点击任意一行进入详情，查看协议/端口分布与饼图统计。");
+        ui.horizontal(|ui| {
+            ui.label("点击列表头切换排序；再次点击同一列切换升/降序。");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(format!(
+                    "当前排序：{} {}",
+                    sort_column_label(self.state.sort_col),
+                    match self.state.sort_dir {
+                        SortDir::Asc => "▲",
+                        SortDir::Desc => "▼",
+                    }
+                ));
+            });
+        });
         ui.add_space(4.0);
 
         let local_ips = self.state.current_local_ips();
@@ -593,39 +699,79 @@ impl NetMonApp {
             return;
         }
 
+        // 改动 3：按 IP 版本拆分
+        let (mut v4, mut v6): (Vec<_>, Vec<_>) = aggregated
+            .into_iter()
+            .partition(|(ip, _)| matches!(ip, IpAddr::V4(_)));
+
+        // 改动 1 + 2：用户选择的列 + 稳定 tiebreaker 排序
+        sort_remote_list(&mut v4, self.state.sort_col, self.state.sort_dir);
+        sort_remote_list(&mut v6, self.state.sort_col, self.state.sort_dir);
+
         egui::ScrollArea::vertical().show(ui, |ui| {
-            egui::Grid::new("ip_list_table")
-                .striped(true)
-                .spacing([12.0, 6.0])
-                .min_col_width(80.0)
-                .show(ui, |ui| {
-                    // 改动 2：表头只展示远端 IP，不展示本机 IP
-                    ui.strong("远端 IP");
-                    ui.strong("会话数");
-                    ui.strong("发送");
-                    ui.strong("接收");
-                    ui.strong("发送包");
-                    ui.strong("接收包");
-                    ui.strong("最近活动");
-                    ui.strong("操作");
-                    ui.end_row();
-
-                    for (remote, agg) in aggregated {
-                        ui.label(format!("{}", remote));
-                        ui.label(format!("{}", agg.flow_count));
-                        ui.label(format_bytes(agg.bytes_sent));
-                        ui.label(format_bytes(agg.bytes_received));
-                        ui.label(format!("{}", agg.packets_sent));
-                        ui.label(format!("{}", agg.packets_received));
-                        ui.label(format!("{:.1}s 前", agg.last_activity_seconds_ago));
-
-                        if ui.button("查看详情").clicked() {
-                            self.state.view = View::Detail { remote };
-                        }
-                        ui.end_row();
-                    }
-                });
+            self.render_ip_section(ui, "IPv4", &v4, "ip_list_v4");
+            ui.add_space(8.0);
+            self.render_ip_section(ui, "IPv6", &v6, "ip_list_v6");
         });
+    }
+
+    /// 渲染单个 IP 段（IPv4 或 IPv6）
+    fn render_ip_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        label: &str,
+        rows: &[(IpAddr, RemoteAggregate)],
+        grid_id: &str,
+    ) {
+        let header = format!("{} ({} 条)", label, rows.len());
+        egui::CollapsingHeader::new(header)
+            .id_salt(grid_id)
+            .default_open(true)
+            .show(ui, |ui| {
+                if rows.is_empty() {
+                    ui.label("（无数据）");
+                    return;
+                }
+
+                egui::Grid::new(grid_id)
+                    .striped(true)
+                    .spacing([12.0, 6.0])
+                    .min_col_width(80.0)
+                    .show(ui, |ui| {
+                        // 可点击表头
+                        sort_header(ui, "远端 IP", SortColumn::RemoteIp,
+                            &mut self.state.sort_col, &mut self.state.sort_dir);
+                        sort_header(ui, "会话数", SortColumn::Flows,
+                            &mut self.state.sort_col, &mut self.state.sort_dir);
+                        sort_header(ui, "发送", SortColumn::BytesSent,
+                            &mut self.state.sort_col, &mut self.state.sort_dir);
+                        sort_header(ui, "接收", SortColumn::BytesReceived,
+                            &mut self.state.sort_col, &mut self.state.sort_dir);
+                        sort_header(ui, "发送包", SortColumn::PacketsSent,
+                            &mut self.state.sort_col, &mut self.state.sort_dir);
+                        sort_header(ui, "接收包", SortColumn::PacketsReceived,
+                            &mut self.state.sort_col, &mut self.state.sort_dir);
+                        sort_header(ui, "最近活动", SortColumn::LastActivity,
+                            &mut self.state.sort_col, &mut self.state.sort_dir);
+                        ui.strong("操作");
+                        ui.end_row();
+
+                        for (remote, agg) in rows {
+                            ui.label(format!("{}", remote));
+                            ui.label(format!("{}", agg.flow_count));
+                            ui.label(format_bytes(agg.bytes_sent));
+                            ui.label(format_bytes(agg.bytes_received));
+                            ui.label(format!("{}", agg.packets_sent));
+                            ui.label(format!("{}", agg.packets_received));
+                            ui.label(format!("{:.1}s 前", agg.last_activity_seconds_ago));
+
+                            if ui.button("查看详情").clicked() {
+                                self.state.view = View::Detail { remote: *remote };
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
     }
 
     /// 第二级：某远端 IP 的协议/端口明细 + 饼图
@@ -719,29 +865,61 @@ impl NetMonApp {
         });
 
         ui.separator();
-        ui.strong("会话明细");
+        ui.horizontal(|ui| {
+            ui.strong("会话明细");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(format!(
+                    "当前排序：{} {}",
+                    detail_sort_column_label(self.state.detail_sort_col),
+                    match self.state.detail_sort_dir {
+                        SortDir::Asc => "▲",
+                        SortDir::Desc => "▼",
+                    }
+                ));
+            });
+        });
+
+        // 预先把 (key, stats, remote_port) 打包成可排序的元组列表
+        let mut detail_rows: Vec<(StatsKey, TrafficStats, Option<u16>)> = entries
+            .iter()
+            .map(|(k, s)| (k.clone(), s.clone(), remote_port_of(k, &local_ips, remote)))
+            .collect();
+
+        sort_detail_list(
+            &mut detail_rows,
+            self.state.detail_sort_col,
+            self.state.detail_sort_dir,
+        );
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             egui::Grid::new("detail_table")
                 .striped(true)
                 .spacing([10.0, 5.0])
                 .show(ui, |ui| {
-                    ui.strong("协议");
-                    ui.strong("应用协议");
-                    ui.strong("远端端口");
-                    ui.strong("进程");
-                    ui.strong("发送");
-                    ui.strong("接收");
-                    ui.strong("发送包");
-                    ui.strong("接收包");
-                    ui.strong("最后活跃");
+                    detail_sort_header(ui, "协议", DetailSortColumn::Protocol,
+                        &mut self.state.detail_sort_col, &mut self.state.detail_sort_dir);
+                    detail_sort_header(ui, "应用协议", DetailSortColumn::AppProtocol,
+                        &mut self.state.detail_sort_col, &mut self.state.detail_sort_dir);
+                    detail_sort_header(ui, "远端端口", DetailSortColumn::RemotePort,
+                        &mut self.state.detail_sort_col, &mut self.state.detail_sort_dir);
+                    detail_sort_header(ui, "进程", DetailSortColumn::Process,
+                        &mut self.state.detail_sort_col, &mut self.state.detail_sort_dir);
+                    detail_sort_header(ui, "发送", DetailSortColumn::BytesSent,
+                        &mut self.state.detail_sort_col, &mut self.state.detail_sort_dir);
+                    detail_sort_header(ui, "接收", DetailSortColumn::BytesReceived,
+                        &mut self.state.detail_sort_col, &mut self.state.detail_sort_dir);
+                    detail_sort_header(ui, "发送包", DetailSortColumn::PacketsSent,
+                        &mut self.state.detail_sort_col, &mut self.state.detail_sort_dir);
+                    detail_sort_header(ui, "接收包", DetailSortColumn::PacketsReceived,
+                        &mut self.state.detail_sort_col, &mut self.state.detail_sort_dir);
+                    detail_sort_header(ui, "最后活跃", DetailSortColumn::LastActivity,
+                        &mut self.state.detail_sort_col, &mut self.state.detail_sort_dir);
                     ui.end_row();
 
-                    for (key, s) in &entries {
+                    for (key, s, port) in &detail_rows {
                         ui.label(format!("{}", key.protocol));
                         ui.label(format!("{}", key.app_protocol));
-                        let remote_port = remote_port_of(key, &local_ips, remote);
-                        ui.label(match remote_port {
+                        ui.label(match port {
                             Some(p) => format!("{}", p),
                             None => "-".to_string(),
                         });
@@ -755,6 +933,145 @@ impl NetMonApp {
                     }
                 });
         });
+    }
+}
+
+/// 详情排序列的中文标签
+fn detail_sort_column_label(col: DetailSortColumn) -> &'static str {
+    match col {
+        DetailSortColumn::Protocol => "协议",
+        DetailSortColumn::AppProtocol => "应用协议",
+        DetailSortColumn::RemotePort => "远端端口",
+        DetailSortColumn::Process => "进程",
+        DetailSortColumn::BytesSent => "发送字节",
+        DetailSortColumn::BytesReceived => "接收字节",
+        DetailSortColumn::PacketsSent => "发送包",
+        DetailSortColumn::PacketsReceived => "接收包",
+        DetailSortColumn::LastActivity => "最后活跃",
+    }
+}
+
+/// 详情页可点击表头
+fn detail_sort_header(
+    ui: &mut egui::Ui,
+    label: &str,
+    col: DetailSortColumn,
+    cur_col: &mut DetailSortColumn,
+    cur_dir: &mut SortDir,
+) {
+    let arrow = if *cur_col == col {
+        match *cur_dir {
+            SortDir::Asc => " ▲",
+            SortDir::Desc => " ▼",
+        }
+    } else {
+        ""
+    };
+    let text = format!("{}{}", label, arrow);
+    let selected = *cur_col == col;
+    if ui.selectable_label(selected, egui::RichText::new(text).strong()).clicked() {
+        if *cur_col == col {
+            *cur_dir = cur_dir.toggle();
+        } else {
+            *cur_col = col;
+            *cur_dir = match col {
+                DetailSortColumn::Protocol
+                | DetailSortColumn::AppProtocol
+                | DetailSortColumn::RemotePort
+                | DetailSortColumn::Process
+                | DetailSortColumn::LastActivity => SortDir::Asc,
+                _ => SortDir::Desc, // 数值列默认降序
+            };
+        }
+    }
+}
+
+/// 对详情条目排序
+/// 关键：附加稳定 tiebreaker（协议名 + 远端端口），避免 HashMap 顺序或相等值导致每帧抖动
+fn sort_detail_list(
+    list: &mut Vec<(StatsKey, TrafficStats, Option<u16>)>,
+    col: DetailSortColumn,
+    dir: SortDir,
+) {
+    use std::cmp::Ordering;
+
+    list.sort_by(|a, b| {
+        let primary: Ordering = match col {
+            DetailSortColumn::Protocol => format!("{}", a.0.protocol).cmp(&format!("{}", b.0.protocol)),
+            DetailSortColumn::AppProtocol => {
+                format!("{}", a.0.app_protocol).cmp(&format!("{}", b.0.app_protocol))
+            }
+            DetailSortColumn::RemotePort => a.2.unwrap_or(0).cmp(&b.2.unwrap_or(0)),
+            DetailSortColumn::Process => {
+                let an = a.0.app_name.as_deref().unwrap_or("");
+                let bn = b.0.app_name.as_deref().unwrap_or("");
+                an.cmp(bn)
+            }
+            DetailSortColumn::BytesSent => a.1.bytes_sent.cmp(&b.1.bytes_sent),
+            DetailSortColumn::BytesReceived => a.1.bytes_received.cmp(&b.1.bytes_received),
+            DetailSortColumn::PacketsSent => a.1.packets_sent.cmp(&b.1.packets_sent),
+            DetailSortColumn::PacketsReceived => a.1.packets_received.cmp(&b.1.packets_received),
+            DetailSortColumn::LastActivity => a
+                .1
+                .last_activity_seconds_ago()
+                .partial_cmp(&b.1.last_activity_seconds_ago())
+                .unwrap_or(Ordering::Equal),
+        };
+
+        let primary = match dir {
+            SortDir::Asc => primary,
+            SortDir::Desc => primary.reverse(),
+        };
+
+        // 稳定 tiebreaker：协议字符串 -> 远端端口
+        primary
+            .then_with(|| format!("{}", a.0.protocol).cmp(&format!("{}", b.0.protocol)))
+            .then_with(|| a.2.unwrap_or(0).cmp(&b.2.unwrap_or(0)))
+    });
+}
+
+/// 排序列的中文标签
+fn sort_column_label(col: SortColumn) -> &'static str {
+    match col {
+        SortColumn::RemoteIp => "远端 IP",
+        SortColumn::Flows => "会话数",
+        SortColumn::BytesSent => "发送字节",
+        SortColumn::BytesReceived => "接收字节",
+        SortColumn::PacketsSent => "发送包",
+        SortColumn::PacketsReceived => "接收包",
+        SortColumn::LastActivity => "最近活动",
+    }
+}
+
+/// 可点击的表头：点击切换排序列；再次点击同一列切换升/降序
+fn sort_header(
+    ui: &mut egui::Ui,
+    label: &str,
+    col: SortColumn,
+    cur_col: &mut SortColumn,
+    cur_dir: &mut SortDir,
+) {
+    let arrow = if *cur_col == col {
+        match *cur_dir {
+            SortDir::Asc => " ▲",
+            SortDir::Desc => " ▼",
+        }
+    } else {
+        ""
+    };
+    let text = format!("{}{}", label, arrow);
+    let selected = *cur_col == col;
+    if ui.selectable_label(selected, egui::RichText::new(text).strong()).clicked() {
+        if *cur_col == col {
+            *cur_dir = cur_dir.toggle();
+        } else {
+            *cur_col = col;
+            // 切换到新列时，数值列默认降序更有用，IP/活动时间默认升序
+            *cur_dir = match col {
+                SortColumn::RemoteIp | SortColumn::LastActivity => SortDir::Asc,
+                _ => SortDir::Desc,
+            };
+        }
     }
 }
 
