@@ -7,8 +7,8 @@ use pnet::packet::{
     ipv6::Ipv6Packet,
     tcp::TcpPacket,
     udp::UdpPacket,
-    icmp::{IcmpPacket, IcmpTypes},
-    icmpv6::{Icmpv6Packet, Icmpv6Types},
+    icmp::IcmpPacket,
+    icmpv6::Icmpv6Packet,
     Packet,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -102,6 +102,83 @@ impl PacketCapturer {
                         log::warn!("Packet receive error: {}", e);
                         continue;
                     }
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    /// 同时在所有"可用"网卡（含 IP 的接口）上抓包。
+    /// 每张网卡一个独立线程，共享一个 `Arc` 包装的回调。
+    /// 返回每张网卡的 (名字, 启动结果)，便于上层报告失败的接口。
+    pub fn start_capture_all<F>(&mut self, callback: F) -> Vec<(String, Result<(), String>)>
+    where
+        F: Fn(PacketInfo) + Send + Sync + 'static,
+    {
+        let callback: Arc<dyn Fn(PacketInfo) + Send + Sync> = Arc::new(callback);
+        self.running.store(true, Ordering::SeqCst);
+
+        let candidates: Vec<NetworkInterface> = self
+            .interfaces
+            .iter()
+            .filter(|i| !i.ips.is_empty())
+            .cloned()
+            .collect();
+
+        let mut results = Vec::with_capacity(candidates.len());
+        for iface in candidates {
+            let name = iface.name.clone();
+            let res = Self::spawn_capture_thread(iface, self.running.clone(), callback.clone());
+            if let Err(e) = &res {
+                log::warn!("跳过网卡 {}: {}", name, e);
+            }
+            results.push((name, res));
+        }
+
+        results
+    }
+
+    /// 内部：为单张网卡打开 channel 并启动抓包线程
+    fn spawn_capture_thread(
+        interface: NetworkInterface,
+        running: Arc<AtomicBool>,
+        callback: Arc<dyn Fn(PacketInfo) + Send + Sync>,
+    ) -> Result<(), String> {
+        let config = datalink::Config {
+            read_timeout: Some(Duration::from_secs(1)),
+            write_timeout: None,
+            ..Default::default()
+        };
+
+        let (mut _tx, mut rx) = match datalink::channel(&interface, config) {
+            Ok(Ethernet(tx, rx)) => (tx, rx),
+            Ok(_) => return Err("不支持的 channel 类型".to_string()),
+            Err(e) => return Err(format!("打开抓包通道失败: {}", e)),
+        };
+
+        let interface_name = interface.name.clone();
+        let interface_ips = interface.ips.clone();
+
+        thread::spawn(move || {
+            // 为该网卡构造一次性的 NetworkInterface（避免每个包重建）
+            let cached_iface = NetworkInterface {
+                name: interface_name.clone(),
+                description: String::new(),
+                ips: interface_ips.clone(),
+                mac: None,
+                index: 0,
+                flags: 0,
+            };
+
+            while running.load(Ordering::SeqCst) {
+                match rx.next() {
+                    Ok(packet) => {
+                        if let Some(packet_info) = parse_packet(packet, &cached_iface) {
+                            callback(packet_info);
+                        }
+                    }
+                    Err(_) => continue,
                 }
             }
         });
@@ -206,13 +283,10 @@ fn parse_ipv4(packet: &[u8], interface: &NetworkInterface) -> Option<PacketInfo>
     let src_ip = ipv4_packet.get_source();
     let dst_ip = ipv4_packet.get_destination();
     let protocol = ipv4_packet.get_next_level_protocol();
-    log::info!("IPv4 Packet: {} -> {} prot {}", ipv4_packet.get_source(), ipv4_packet.get_destination(), ipv4_packet.get_next_level_protocol());
 
     let (src_port, dst_port, proto_type) = match protocol {
         IpNextHeaderProtocols::Tcp => {
-            let tcp_packettest = TcpPacket::new(ipv4_packet.payload())?;
-            log::info!("src {} -> dst {}", tcp_packettest.get_source(), tcp_packettest.get_destination());
-
+            // 修复 B2：之前 TcpPacket::new 被调用两次并对每个包打两行 info 日志
             let tcp_packet = TcpPacket::new(ipv4_packet.payload())?;
             (
                 Some(tcp_packet.get_source()),
@@ -229,18 +303,12 @@ fn parse_ipv4(packet: &[u8], interface: &NetworkInterface) -> Option<PacketInfo>
             )
         }
         IpNextHeaderProtocols::Icmp => {
-            let icmp_packet = IcmpPacket::new(ipv4_packet.payload())?;
-            let icmp_type = icmp_packet.get_icmp_type();
-            let proto = if icmp_type == IcmpTypes::EchoReply {
-                Protocol::ICMP
-            } else {
-                Protocol::Other(1) // ICMP type
-            };
-            (None, None, proto)
+            // 修复 B3：所有 ICMP 类型都归为 Protocol::ICMP，
+            // 之前只有 EchoReply 才识别为 ICMP，EchoRequest 被错判为 Other(1)
+            let _icmp_packet = IcmpPacket::new(ipv4_packet.payload())?;
+            (None, None, Protocol::ICMP)
         }
-        _ => {
-            (None, None, Protocol::Other(protocol.0))
-        }
+        _ => (None, None, Protocol::Other(protocol.0)),
     };
 
     let app_protocol = identify_application_protocol(src_port, dst_port, proto_type);
@@ -291,14 +359,9 @@ fn parse_ipv6(packet: &[u8], interface: &NetworkInterface) -> Option<PacketInfo>
             )
         }
         IpNextHeaderProtocols::Icmpv6 => {
-            let icmpv6_packet = Icmpv6Packet::new(ipv6_packet.payload())?;
-            let icmp_type = icmpv6_packet.get_icmpv6_type();
-            let proto = if icmp_type == Icmpv6Types::EchoReply {
-                Protocol::ICMPv6
-            } else {
-                Protocol::Other(58) // ICMPv6
-            };
-            (None, None, proto)
+            // 修复 B3：所有 ICMPv6 类型都归为 Protocol::ICMPv6
+            let _icmpv6_packet = Icmpv6Packet::new(ipv6_packet.payload())?;
+            (None, None, Protocol::ICMPv6)
         }
         _ => {
             (None, None, Protocol::Other(next_header.0))

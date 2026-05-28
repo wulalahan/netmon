@@ -115,6 +115,57 @@ mod tests {
     }
 
     #[test]
+    fn test_pid_late_resolution_no_fragment() {
+        // 修复 B1 的回归测试：
+        // 同一条流的首批包 PID 未知，后续包 PID 已知。
+        // 之前 pid/app_name 在 StatsKey 里 -> 拆成两条 -> 进程统计被低估。
+        // 现在 pid/app_name 走旁路 map -> 同一条流，进程信息在拿到后回填。
+        let collector = StatsCollector::new();
+
+        let flow = FlowKey {
+            src_ip: "192.168.1.10".parse().unwrap(),
+            dst_ip: "1.2.3.4".parse().unwrap(),
+            src_port: Some(54321),
+            dst_port: Some(443),
+            protocol: Protocol::TCP,
+            app_protocol: ApplicationProtocol::HTTPS,
+            interface: "eth0".to_string(),
+        };
+
+        // 第 1 个包：PID 未知
+        collector.process_packet(
+            &PacketInfo {
+                flow_key: flow.clone(),
+                size: 100,
+                is_incoming: false,
+                timestamp: std::time::Instant::now(),
+            },
+            None,
+            None,
+        );
+        // 第 2 个包：PID 已知
+        collector.process_packet(
+            &PacketInfo {
+                flow_key: flow,
+                size: 200,
+                is_incoming: false,
+                timestamp: std::time::Instant::now(),
+            },
+            Some(1234),
+            Some("chrome.exe".to_string()),
+        );
+
+        let with_proc = collector.get_all_with_process();
+        assert_eq!(with_proc.len(), 1, "同一流必须聚合为 1 条，无论 PID 何时解析出来");
+
+        let (_, stats, info) = &with_proc[0];
+        assert_eq!(stats.bytes_sent, 300, "两个包的字节数必须累加");
+        assert_eq!(stats.packets_sent, 2);
+        assert_eq!(info.pid, Some(1234), "PID 解析后应回填到现有流");
+        assert_eq!(info.name.as_deref(), Some("chrome.exe"));
+    }
+
+    #[test]
     fn test_bidirectional_session_merge() {
         let collector = StatsCollector::new();
         

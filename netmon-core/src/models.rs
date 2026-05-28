@@ -79,10 +79,15 @@ pub struct FlowKey {
 }
 
 /// 统计键（用于聚合）- 双向会话使用规范化的键
+///
+/// 修复 B1：之前 `pid` / `app_name` 也在 key 里，导致同一流在 PID 解析前后
+/// 被拆成两条统计（"未识别" 和 "正确进程"），进程总包数被低估。现在 key
+/// 只承载真正稳定的五元组身份；PID/进程名作为"软属性"存在
+/// `StatsCollector::process_info` 旁路 map 中。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StatsKey {
     pub interface: String,
-    // 规范化的IP对（小的在前）
+    // 规范化的 IP 对（小的在前）
     pub ip1: IpAddr,
     pub ip2: IpAddr,
     // 规范化的端口对
@@ -90,8 +95,6 @@ pub struct StatsKey {
     pub port2: Option<u16>,
     pub protocol: Protocol,
     pub app_protocol: ApplicationProtocol,
-    pub app_name: Option<String>,
-    pub pid: Option<u32>,
 }
 
 impl StatsKey {
@@ -104,10 +107,8 @@ impl StatsKey {
         dst_port: Option<u16>,
         protocol: Protocol,
         app_protocol: ApplicationProtocol,
-        app_name: Option<String>,
-        pid: Option<u32>,
     ) -> Self {
-        // 规范化：确保IP对的顺序一致
+        // 规范化：确保 IP 对的顺序一致
         let (ip1, ip2, port1, port2) = if src_ip <= dst_ip {
             (src_ip, dst_ip, src_port, dst_port)
         } else {
@@ -122,10 +123,15 @@ impl StatsKey {
             port2,
             protocol,
             app_protocol,
-            app_name,
-            pid,
         }
     }
+}
+
+/// 单条流对应的进程信息（PID + 进程名）
+#[derive(Debug, Clone, Default)]
+pub struct ProcessInfo {
+    pub pid: Option<u32>,
+    pub name: Option<String>,
 }
 
 /// 流量统计数据

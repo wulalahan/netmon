@@ -1,12 +1,17 @@
 use eframe::egui;
-use netmon_core::{PacketCapturer, StatsCollector, PacketInfo, StatsKey, TrafficStats};
+use netmon_core::{
+    PacketCapturer, PacketInfo, ProcessInfo, StatsCollector, StatsKey, TrafficStats,
+};
 use netmon_process::{PlatformResolver, ProcessResolver};
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+/// 一行原始数据：归一化的 StatsKey + 流量计数 + 进程信息
+type Row = (StatsKey, TrafficStats, ProcessInfo);
 
 /// 网卡条目（友好显示）
 #[derive(Debug, Clone)]
@@ -37,13 +42,33 @@ impl CastType {
     }
 }
 
+/// 顶层模式：按 IP 还是按进程
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TopMode {
+    ByIp,
+    ByProcess,
+}
+
+impl TopMode {
+    fn label(self) -> &'static str {
+        match self {
+            TopMode::ByIp => "按 IP",
+            TopMode::ByProcess => "按进程",
+        }
+    }
+}
+
 /// 当前查看的视图层级
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum View {
-    /// 第一级：按远端 IP 聚合的列表
+    /// 按 IP 模式 · 第一级：按远端 IP 聚合的列表
     IpList,
-    /// 第二级：某一远端 IP 的协议/端口明细 + 饼图
-    Detail { remote: IpAddr },
+    /// 按 IP 模式 · 第二级：某一远端 IP 的协议/端口明细 + 饼图
+    IpDetail { remote: IpAddr },
+    /// 按进程模式 · 第一级：所有进程列表
+    ProcessList,
+    /// 按进程模式 · 第二级：某进程的所有会话明细
+    ProcessDetail { pid: Option<u32>, name: Option<String> },
 }
 
 /// 单个远端 IP 的聚合数据
@@ -59,17 +84,32 @@ struct RemoteAggregate {
     last_activity_seconds_ago: f64,
 }
 
+/// 单个进程的聚合数据
+#[derive(Debug, Clone, Default)]
+struct ProcessAggregate {
+    pid: Option<u32>,
+    name: Option<String>,
+    bytes_sent: u64,
+    bytes_received: u64,
+    packets_sent: u64,
+    packets_received: u64,
+    flow_count: usize,
+    last_activity_seconds_ago: f64,
+}
+
 /// 应用程序状态
 struct AppState {
     capturer: Option<PacketCapturer>,
     stats_collector: Arc<StatsCollector>,
-    resolver: Arc<Mutex<PlatformResolver>>,
-    /// 所有可选网卡（含友好标签）
+    /// 解析器用 RwLock：抓包线程读并发，后台刷新线程写独占
+    resolver: Arc<RwLock<PlatformResolver>>,
+    /// 所有可监控网卡（含友好标签）—— 启动后会全部并行抓包
     interfaces_info: Vec<InterfaceInfo>,
-    selected_interface: String,
+    /// 每个网卡的抓包启动结果（成功 / 失败原因）
+    capture_results: Vec<(String, Result<(), String>)>,
     is_capturing: bool,
-    last_update: Instant,
-    refresh_interval: f32,
+    /// 顶层模式：按 IP / 按进程
+    top_mode: TopMode,
     /// 当前 UI 视图
     view: View,
     /// 当前选中的传输类别 tab
@@ -82,12 +122,29 @@ struct AppState {
     detail_sort_col: DetailSortColumn,
     /// 详情页 "会话明细" 表的排序方向
     detail_sort_dir: SortDir,
+    /// 进程列表的排序列
+    proc_sort_col: ProcSortColumn,
+    /// 进程列表的排序方向
+    proc_sort_dir: SortDir,
 }
 
 /// IP 列表可排序的列
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SortColumn {
     RemoteIp,
+    Flows,
+    BytesSent,
+    BytesReceived,
+    PacketsSent,
+    PacketsReceived,
+    LastActivity,
+}
+
+/// 进程列表可排序的列
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcSortColumn {
+    Pid,
+    Name,
     Flows,
     BytesSent,
     BytesReceived,
@@ -141,47 +198,51 @@ impl AppState {
             })
             .collect();
 
-        // 默认优选第一张有 IP 的网卡；找不到则取第一张
-        let default = interfaces_info
-            .iter()
-            .find(|i| !i.ips.is_empty())
-            .or_else(|| interfaces_info.first());
-        let selected_interface = default.map(|i| i.name.clone()).unwrap_or_default();
+        let resolver = Arc::new(RwLock::new(PlatformResolver::new()));
+
+        // resolver 刷新放后台线程，独立于 GUI 帧率（每 250ms）：
+        // - RwLock：多张网卡的抓包线程都用 read() 并发查询，互不阻塞；
+        //   只有 refresh 才用 write() 独占（5-50ms）
+        // - 短连接（>= 250ms）能赶上一次刷新窗口
+        {
+            let resolver = resolver.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(250));
+                if let Ok(mut r) = resolver.write() {
+                    r.refresh();
+                }
+            });
+        }
 
         Self {
             capturer: Some(capturer),
             stats_collector: Arc::new(StatsCollector::new()),
-            resolver: Arc::new(Mutex::new(PlatformResolver::new())),
+            resolver,
             interfaces_info,
-            selected_interface,
+            capture_results: Vec::new(),
             is_capturing: false,
-            last_update: Instant::now(),
-            refresh_interval: 1.0,
+            top_mode: TopMode::ByIp,
             view: View::IpList,
             cast_filter: CastType::Unicast,
             // 默认按远端 IP 升序：稳定排序，不会因为流量变化而每帧重排
             sort_col: SortColumn::RemoteIp,
             sort_dir: SortDir::Asc,
-            // 详情页默认按协议升序，同样是稳定排序
+            // 详情页默认按协议升序
             detail_sort_col: DetailSortColumn::Protocol,
             detail_sort_dir: SortDir::Asc,
+            // 进程列表默认按进程名升序（稳定）
+            proc_sort_col: ProcSortColumn::Name,
+            proc_sort_dir: SortDir::Asc,
         }
     }
 
+    /// 所有"有 IP 的"网卡的本机 IP 之和（用于挑选远端 IP）
     fn current_local_ips(&self) -> Vec<IpAddr> {
         self.interfaces_info
             .iter()
-            .find(|i| i.name == self.selected_interface)
-            .map(|i| i.ips.clone())
-            .unwrap_or_default()
-    }
-
-    fn current_interface_label(&self) -> String {
-        self.interfaces_info
-            .iter()
-            .find(|i| i.name == self.selected_interface)
-            .map(|i| i.label.clone())
-            .unwrap_or_else(|| self.selected_interface.clone())
+            .filter(|i| !i.ips.is_empty())
+            .flat_map(|i| i.ips.iter().copied())
+            .collect()
     }
 
     fn start_capture(&mut self) {
@@ -189,30 +250,32 @@ impl AppState {
             return;
         }
 
-        let interface_name = self.selected_interface.clone();
         let stats = self.stats_collector.clone();
         let resolver = self.resolver.clone();
 
         if let Some(capturer) = &mut self.capturer {
-            match capturer.start_capture(&interface_name, move |packet_info: PacketInfo| {
-                let resolver_guard = resolver.lock().unwrap();
-
-                let (pid, app_name) = if let Some(pid) = resolver_guard.resolve_pid(&packet_info.flow_key) {
-                    let name = resolver_guard.pid_to_name(pid);
-                    (Some(pid), name)
+            // 同时在所有有 IP 的网卡上启动抓包
+            let results = capturer.start_capture_all(move |packet_info: PacketInfo| {
+                // 这个闭包会被多张网卡的多个线程并发调用；
+                // RwLock::read() 让所有抓包线程能并行查询 resolver，互不串行化
+                let (pid, app_name) = if let Ok(resolver_guard) = resolver.read() {
+                    if let Some(pid) = resolver_guard.resolve_pid(&packet_info.flow_key) {
+                        let name = resolver_guard.pid_to_name(pid);
+                        (Some(pid), name)
+                    } else {
+                        (None, None)
+                    }
                 } else {
                     (None, None)
                 };
-
                 stats.process_packet(&packet_info, pid, app_name);
-            }) {
-                Ok(()) => {
-                    self.is_capturing = true;
-                    log::info!("Started capturing on interface: {}", interface_name);
-                }
-                Err(e) => {
-                    log::error!("Failed to start capture: {}", e);
-                }
+            });
+
+            let ok = results.iter().filter(|(_, r)| r.is_ok()).count();
+            log::info!("启动抓包：{} / {} 张网卡成功", ok, results.len());
+            self.capture_results = results;
+            if ok > 0 {
+                self.is_capturing = true;
             }
         }
     }
@@ -399,13 +462,13 @@ fn format_bytes(bytes: u64) -> String {
 
 /// 按远端 IP 聚合（先按 cast 过滤）。返回未排序的结果，由调用方决定排序方式。
 fn aggregate_by_remote(
-    stats: &[(StatsKey, TrafficStats)],
+    rows: &[Row],
     local_ips: &[IpAddr],
     cast_filter: CastType,
 ) -> Vec<(IpAddr, RemoteAggregate)> {
     let mut map: HashMap<IpAddr, RemoteAggregate> = HashMap::new();
 
-    for (key, st) in stats {
+    for (key, st, _) in rows {
         if classify_pair(key.ip1, key.ip2) != cast_filter {
             continue;
         }
@@ -577,66 +640,128 @@ fn draw_pie_legend(ui: &mut egui::Ui, values: &[(String, u64, egui::Color32)]) {
 
 impl eframe::App for NetMonApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.state.last_update.elapsed() >= Duration::from_secs_f32(self.state.refresh_interval) {
-            if let Ok(mut resolver) = self.state.resolver.lock() {
-                resolver.refresh();
-            }
-            self.state.last_update = Instant::now();
-            ctx.request_repaint();
-        }
+        // resolver 刷新由独立后台线程负责（见 AppState::new）；
+        // 这里只需要让 UI 周期性重绘以反映新流量
+        // (M3 修复：去掉了曾经基于 last_update/refresh_interval 的冗余 repaint 触发，
+        //  下方的 request_repaint_after 已经统一处理重绘节奏)
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("NetMon - 网络流量监控");
             ui.separator();
 
-            // 控制栏
+            // 控制栏 —— 不再选择单网卡，所有可用网卡并行抓包
             ui.horizontal(|ui| {
-                ui.label("选择网卡:");
-
-                // 改动 1：ComboBox 显示 友好名 + IP
-                let current_label = self.state.current_interface_label();
-                let interfaces_info = self.state.interfaces_info.clone();
-                egui::ComboBox::from_id_salt("interface")
-                    .width(420.0)
-                    .selected_text(current_label)
-                    .show_ui(ui, |ui| {
-                        for info in &interfaces_info {
-                            ui.selectable_value(
-                                &mut self.state.selected_interface,
-                                info.name.clone(),
-                                &info.label,
-                            );
-                        }
-                    });
+                let monitored = self
+                    .state
+                    .interfaces_info
+                    .iter()
+                    .filter(|i| !i.ips.is_empty())
+                    .count();
+                ui.label(format!("可监控网卡: {} 张", monitored));
 
                 if !self.state.is_capturing {
-                    if ui.button("开始捕获").clicked() {
+                    if ui.button("开始抓包 (全部网卡)").clicked() {
                         self.state.start_capture();
                     }
                 } else {
-                    if ui.button("停止捕获").clicked() {
+                    if ui.button("停止抓包").clicked() {
                         self.state.stop_capture();
                     }
                 }
 
                 if ui.button("清空统计").clicked() {
                     self.state.stats_collector.clear();
-                    self.state.view = View::IpList;
+                    self.state.view = match self.state.top_mode {
+                        TopMode::ByIp => View::IpList,
+                        TopMode::ByProcess => View::ProcessList,
+                    };
                 }
 
-                ui.label(format!(
-                    "状态: {}",
-                    if self.state.is_capturing { "捕获中" } else { "已停止" }
-                ));
+                let ok = self.state.capture_results.iter().filter(|(_, r)| r.is_ok()).count();
+                let total = self.state.capture_results.len();
+                let status = if self.state.is_capturing {
+                    format!("捕获中 ({}/{})", ok, total)
+                } else {
+                    "已停止".to_string()
+                };
+                ui.label(format!("状态: {}", status));
+            });
+
+            // 失败接口提示（使用网卡的友好标签，更可读）
+            let failed_labels: Vec<String> = self
+                .state
+                .capture_results
+                .iter()
+                .filter(|(_, r)| r.is_err())
+                .map(|(n, _)| {
+                    self.state
+                        .interfaces_info
+                        .iter()
+                        .find(|i| &i.name == n)
+                        .map(|i| i.label.clone())
+                        .unwrap_or_else(|| n.clone())
+                })
+                .collect();
+            if !failed_labels.is_empty() {
+                ui.colored_label(
+                    egui::Color32::from_rgb(180, 140, 40),
+                    format!(
+                        "⚠ 以下网卡未能启动 (常见原因: 需 Npcap / 接口不支持): {}",
+                        failed_labels.join("; ")
+                    ),
+                );
+            }
+
+            // 可展开的"监控的网卡"列表（友好名 + IP）
+            let monitored_labels: Vec<&str> = self
+                .state
+                .interfaces_info
+                .iter()
+                .filter(|i| !i.ips.is_empty())
+                .map(|i| i.label.as_str())
+                .collect();
+            if !monitored_labels.is_empty() {
+                egui::CollapsingHeader::new("监控的网卡明细")
+                    .id_salt("monitored_ifaces")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        for label in &monitored_labels {
+                            ui.label(format!("• {}", label));
+                        }
+                    });
+            }
+
+            ui.separator();
+
+            // 顶层模式 tab
+            ui.horizontal(|ui| {
+                for mode in [TopMode::ByIp, TopMode::ByProcess] {
+                    if ui
+                        .selectable_label(self.state.top_mode == mode, mode.label())
+                        .clicked()
+                    {
+                        self.state.top_mode = mode;
+                        // 切换顶层模式时把视图也复位到对应一级
+                        self.state.view = match mode {
+                            TopMode::ByIp => View::IpList,
+                            TopMode::ByProcess => View::ProcessList,
+                        };
+                    }
+                }
             });
 
             ui.separator();
 
-            let all_stats = self.state.stats_collector.get_all_stats();
+            // 统一取 (StatsKey, TrafficStats, ProcessInfo)，下游全部用这套数据
+            let all_stats = self.state.stats_collector.get_all_with_process();
 
             match self.state.view.clone() {
                 View::IpList => self.render_ip_list(ui, &all_stats),
-                View::Detail { remote } => self.render_detail(ui, &all_stats, remote),
+                View::IpDetail { remote } => self.render_detail(ui, &all_stats, remote),
+                View::ProcessList => self.render_process_list(ui, &all_stats),
+                View::ProcessDetail { pid, name } => {
+                    self.render_process_detail(ui, &all_stats, pid, name.as_deref())
+                }
             }
         });
 
@@ -646,10 +771,10 @@ impl eframe::App for NetMonApp {
 
 impl NetMonApp {
     /// 顶层 tab 栏：单播 / 组播 / 广播
-    fn render_cast_tabs(&mut self, ui: &mut egui::Ui, stats: &[(StatsKey, TrafficStats)]) {
+    fn render_cast_tabs(&mut self, ui: &mut egui::Ui, rows: &[Row]) {
         // 统计各类别的会话数
         let mut counts: HashMap<CastType, usize> = HashMap::new();
-        for (k, _) in stats {
+        for (k, _, _) in rows {
             *counts.entry(classify_pair(k.ip1, k.ip2)).or_insert(0) += 1;
         }
 
@@ -667,7 +792,7 @@ impl NetMonApp {
     }
 
     /// 第一级：按远端 IP 显示
-    fn render_ip_list(&mut self, ui: &mut egui::Ui, all_stats: &[(StatsKey, TrafficStats)]) {
+    fn render_ip_list(&mut self, ui: &mut egui::Ui, all_stats: &[Row]) {
         // 单播/组播/广播 tab
         self.render_cast_tabs(ui, all_stats);
         ui.separator();
@@ -766,7 +891,7 @@ impl NetMonApp {
                             ui.label(format!("{:.1}s 前", agg.last_activity_seconds_ago));
 
                             if ui.button("查看详情").clicked() {
-                                self.state.view = View::Detail { remote: *remote };
+                                self.state.view = View::IpDetail { remote: *remote };
                             }
                             ui.end_row();
                         }
@@ -778,7 +903,7 @@ impl NetMonApp {
     fn render_detail(
         &mut self,
         ui: &mut egui::Ui,
-        all_stats: &[(StatsKey, TrafficStats)],
+        all_stats: &[Row],
         remote: IpAddr,
     ) {
         ui.horizontal(|ui| {
@@ -793,9 +918,9 @@ impl NetMonApp {
         let cast_filter = self.state.cast_filter;
 
         // 过滤出涉及该远端 IP、且类别匹配的所有条目
-        let entries: Vec<(StatsKey, TrafficStats)> = all_stats
+        let entries: Vec<Row> = all_stats
             .iter()
-            .filter(|(k, _)| {
+            .filter(|(k, _, _)| {
                 if classify_pair(k.ip1, k.ip2) != cast_filter {
                     return false;
                 }
@@ -813,11 +938,10 @@ impl NetMonApp {
         let mut by_app: HashMap<String, u64> = HashMap::new();
         let mut by_port: HashMap<String, u64> = HashMap::new();
 
-        for (k, s) in &entries {
+        for (k, s, _) in &entries {
             let total = s.bytes_sent + s.bytes_received;
             *by_app.entry(format!("{}", k.app_protocol)).or_insert(0) += total;
 
-            // 改动 2：端口标签只展示 "协议 + 远端端口"，不再显示本机端口
             let remote_port = remote_port_of(k, &local_ips, remote);
             let port_label = match remote_port {
                 Some(p) => format!("{} :{}", k.protocol, p),
@@ -879,10 +1003,17 @@ impl NetMonApp {
             });
         });
 
-        // 预先把 (key, stats, remote_port) 打包成可排序的元组列表
-        let mut detail_rows: Vec<(StatsKey, TrafficStats, Option<u16>)> = entries
+        // (key, stats, remote_port, proc_info) —— 包含进程信息以便显示和按进程排序
+        let mut detail_rows: Vec<(StatsKey, TrafficStats, Option<u16>, ProcessInfo)> = entries
             .iter()
-            .map(|(k, s)| (k.clone(), s.clone(), remote_port_of(k, &local_ips, remote)))
+            .map(|(k, s, p)| {
+                (
+                    k.clone(),
+                    s.clone(),
+                    remote_port_of(k, &local_ips, remote),
+                    p.clone(),
+                )
+            })
             .collect();
 
         sort_detail_list(
@@ -916,14 +1047,246 @@ impl NetMonApp {
                         &mut self.state.detail_sort_col, &mut self.state.detail_sort_dir);
                     ui.end_row();
 
-                    for (key, s, port) in &detail_rows {
+                    for (key, s, port, proc_info) in &detail_rows {
                         ui.label(format!("{}", key.protocol));
                         ui.label(format!("{}", key.app_protocol));
                         ui.label(match port {
                             Some(p) => format!("{}", p),
                             None => "-".to_string(),
                         });
-                        ui.label(key.app_name.clone().unwrap_or_else(|| "未知".to_string()));
+                        ui.label(proc_info.name.clone().unwrap_or_else(|| "未知".to_string()));
+                        ui.label(format_bytes(s.bytes_sent));
+                        ui.label(format_bytes(s.bytes_received));
+                        ui.label(format!("{}", s.packets_sent));
+                        ui.label(format!("{}", s.packets_received));
+                        ui.label(format!("{:.2}s", s.last_activity_seconds_ago()));
+                        ui.end_row();
+                    }
+                });
+        });
+    }
+
+    /// 按进程模式 · 第一级：所有进程聚合列表
+    fn render_process_list(&mut self, ui: &mut egui::Ui, all_stats: &[Row]) {
+        ui.heading("实时流量统计 · 按进程");
+        ui.horizontal(|ui| {
+            ui.label("点击行查看该进程所有会话明细；点击列头切换排序。");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(format!(
+                    "当前排序：{} {}",
+                    proc_sort_column_label(self.state.proc_sort_col),
+                    match self.state.proc_sort_dir {
+                        SortDir::Asc => "▲",
+                        SortDir::Desc => "▼",
+                    }
+                ));
+            });
+        });
+        ui.add_space(4.0);
+
+        let mut rows = aggregate_by_process(all_stats);
+        if rows.is_empty() {
+            ui.label("暂无数据。");
+            return;
+        }
+        sort_process_list(&mut rows, self.state.proc_sort_col, self.state.proc_sort_dir);
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::Grid::new("proc_table")
+                .striped(true)
+                .spacing([12.0, 6.0])
+                .min_col_width(70.0)
+                .show(ui, |ui| {
+                    proc_sort_header(ui, "PID", ProcSortColumn::Pid,
+                        &mut self.state.proc_sort_col, &mut self.state.proc_sort_dir);
+                    proc_sort_header(ui, "进程名", ProcSortColumn::Name,
+                        &mut self.state.proc_sort_col, &mut self.state.proc_sort_dir);
+                    proc_sort_header(ui, "会话数", ProcSortColumn::Flows,
+                        &mut self.state.proc_sort_col, &mut self.state.proc_sort_dir);
+                    proc_sort_header(ui, "发送", ProcSortColumn::BytesSent,
+                        &mut self.state.proc_sort_col, &mut self.state.proc_sort_dir);
+                    proc_sort_header(ui, "接收", ProcSortColumn::BytesReceived,
+                        &mut self.state.proc_sort_col, &mut self.state.proc_sort_dir);
+                    proc_sort_header(ui, "发送包", ProcSortColumn::PacketsSent,
+                        &mut self.state.proc_sort_col, &mut self.state.proc_sort_dir);
+                    proc_sort_header(ui, "接收包", ProcSortColumn::PacketsReceived,
+                        &mut self.state.proc_sort_col, &mut self.state.proc_sort_dir);
+                    proc_sort_header(ui, "最近活动", ProcSortColumn::LastActivity,
+                        &mut self.state.proc_sort_col, &mut self.state.proc_sort_dir);
+                    ui.strong("操作");
+                    ui.end_row();
+
+                    for row in &rows {
+                        ui.label(match row.pid {
+                            Some(p) => format!("{}", p),
+                            None => "-".to_string(),
+                        });
+                        ui.label(row.name.clone().unwrap_or_else(|| "未识别".to_string()));
+                        ui.label(format!("{}", row.flow_count));
+                        ui.label(format_bytes(row.bytes_sent));
+                        ui.label(format_bytes(row.bytes_received));
+                        ui.label(format!("{}", row.packets_sent));
+                        ui.label(format!("{}", row.packets_received));
+                        ui.label(format!("{:.1}s 前", row.last_activity_seconds_ago));
+
+                        if ui.button("查看会话").clicked() {
+                            self.state.view = View::ProcessDetail {
+                                pid: row.pid,
+                                name: row.name.clone(),
+                            };
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+    }
+
+    /// 按进程模式 · 第二级：单个进程的所有会话明细 + 饼图
+    fn render_process_detail(
+        &mut self,
+        ui: &mut egui::Ui,
+        all_stats: &[Row],
+        pid: Option<u32>,
+        name: Option<&str>,
+    ) {
+        ui.horizontal(|ui| {
+            if ui.button("← 返回").clicked() {
+                self.state.view = View::ProcessList;
+            }
+            let title = match (pid, name) {
+                (Some(p), Some(n)) => format!("详情 · 进程 {} (PID {})", n, p),
+                (Some(p), None) => format!("详情 · PID {}", p),
+                (None, _) => "详情 · 未识别进程".to_string(),
+            };
+            ui.heading(title);
+        });
+        ui.add_space(4.0);
+
+        let local_ips = self.state.current_local_ips();
+
+        // 过滤出此进程的所有会话（PID 现在在旁路的 ProcessInfo 里）
+        let entries: Vec<Row> = all_stats
+            .iter()
+            .filter(|(_, _, p)| p.pid == pid)
+            .cloned()
+            .collect();
+
+        if entries.is_empty() {
+            ui.label("该进程暂无数据（可能已被清空或进程已退出）。");
+            return;
+        }
+
+        // 饼图数据：按应用协议 + 按远端 IP
+        let mut by_app: HashMap<String, u64> = HashMap::new();
+        let mut by_remote: HashMap<String, u64> = HashMap::new();
+        for (k, s, _) in &entries {
+            let total = s.bytes_sent + s.bytes_received;
+            *by_app.entry(format!("{}", k.app_protocol)).or_insert(0) += total;
+            let remote = pick_remote(k.ip1, k.ip2, &local_ips);
+            *by_remote.entry(format!("{}", remote)).or_insert(0) += total;
+        }
+
+        let mut app_values: Vec<(String, u64, egui::Color32)> = by_app
+            .into_iter()
+            .map(|(label, v)| {
+                let c = color_for_label(&label);
+                (label, v, c)
+            })
+            .collect();
+        app_values.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut remote_values: Vec<(String, u64, egui::Color32)> = by_remote
+            .into_iter()
+            .map(|(label, v)| {
+                let c = color_for_label(&label);
+                (label, v, c)
+            })
+            .collect();
+        remote_values.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.strong("按应用协议");
+                draw_pie_chart(ui, 220.0, &app_values);
+                ui.add_space(4.0);
+                draw_pie_legend(ui, &app_values);
+            });
+            ui.add_space(24.0);
+            ui.vertical(|ui| {
+                ui.strong("按远端 IP");
+                draw_pie_chart(ui, 220.0, &remote_values);
+                ui.add_space(4.0);
+                draw_pie_legend(ui, &remote_values);
+            });
+        });
+
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.strong("会话明细");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(format!(
+                    "当前排序：{} {}",
+                    detail_sort_column_label(self.state.detail_sort_col),
+                    match self.state.detail_sort_dir {
+                        SortDir::Asc => "▲",
+                        SortDir::Desc => "▼",
+                    }
+                ));
+            });
+        });
+
+        let mut detail_rows: Vec<(StatsKey, TrafficStats, Option<u16>, ProcessInfo)> = entries
+            .iter()
+            .map(|(k, s, p)| {
+                let remote = pick_remote(k.ip1, k.ip2, &local_ips);
+                (
+                    k.clone(),
+                    s.clone(),
+                    remote_port_of(k, &local_ips, remote),
+                    p.clone(),
+                )
+            })
+            .collect();
+
+        sort_detail_list(
+            &mut detail_rows,
+            self.state.detail_sort_col,
+            self.state.detail_sort_dir,
+        );
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::Grid::new("proc_detail_table")
+                .striped(true)
+                .spacing([10.0, 5.0])
+                .show(ui, |ui| {
+                    detail_sort_header(ui, "协议", DetailSortColumn::Protocol,
+                        &mut self.state.detail_sort_col, &mut self.state.detail_sort_dir);
+                    detail_sort_header(ui, "应用协议", DetailSortColumn::AppProtocol,
+                        &mut self.state.detail_sort_col, &mut self.state.detail_sort_dir);
+                    detail_sort_header(ui, "远端端口", DetailSortColumn::RemotePort,
+                        &mut self.state.detail_sort_col, &mut self.state.detail_sort_dir);
+                    ui.strong("远端 IP");
+                    detail_sort_header(ui, "发送", DetailSortColumn::BytesSent,
+                        &mut self.state.detail_sort_col, &mut self.state.detail_sort_dir);
+                    detail_sort_header(ui, "接收", DetailSortColumn::BytesReceived,
+                        &mut self.state.detail_sort_col, &mut self.state.detail_sort_dir);
+                    detail_sort_header(ui, "发送包", DetailSortColumn::PacketsSent,
+                        &mut self.state.detail_sort_col, &mut self.state.detail_sort_dir);
+                    detail_sort_header(ui, "接收包", DetailSortColumn::PacketsReceived,
+                        &mut self.state.detail_sort_col, &mut self.state.detail_sort_dir);
+                    detail_sort_header(ui, "最后活跃", DetailSortColumn::LastActivity,
+                        &mut self.state.detail_sort_col, &mut self.state.detail_sort_dir);
+                    ui.end_row();
+
+                    for (key, s, port, _proc) in &detail_rows {
+                        ui.label(format!("{}", key.protocol));
+                        ui.label(format!("{}", key.app_protocol));
+                        ui.label(match port {
+                            Some(p) => format!("{}", p),
+                            None => "-".to_string(),
+                        });
+                        let remote = pick_remote(key.ip1, key.ip2, &local_ips);
+                        ui.label(format!("{}", remote));
                         ui.label(format_bytes(s.bytes_sent));
                         ui.label(format_bytes(s.bytes_received));
                         ui.label(format!("{}", s.packets_sent));
@@ -989,7 +1352,7 @@ fn detail_sort_header(
 /// 对详情条目排序
 /// 关键：附加稳定 tiebreaker（协议名 + 远端端口），避免 HashMap 顺序或相等值导致每帧抖动
 fn sort_detail_list(
-    list: &mut Vec<(StatsKey, TrafficStats, Option<u16>)>,
+    list: &mut Vec<(StatsKey, TrafficStats, Option<u16>, ProcessInfo)>,
     col: DetailSortColumn,
     dir: SortDir,
 ) {
@@ -1003,8 +1366,9 @@ fn sort_detail_list(
             }
             DetailSortColumn::RemotePort => a.2.unwrap_or(0).cmp(&b.2.unwrap_or(0)),
             DetailSortColumn::Process => {
-                let an = a.0.app_name.as_deref().unwrap_or("");
-                let bn = b.0.app_name.as_deref().unwrap_or("");
+                // 从旁路的 ProcessInfo 取名字（之前是 StatsKey.app_name —— 已重构）
+                let an = a.3.name.as_deref().unwrap_or("");
+                let bn = b.3.name.as_deref().unwrap_or("");
                 an.cmp(bn)
             }
             DetailSortColumn::BytesSent => a.1.bytes_sent.cmp(&b.1.bytes_sent),
@@ -1023,7 +1387,6 @@ fn sort_detail_list(
             SortDir::Desc => primary.reverse(),
         };
 
-        // 稳定 tiebreaker：协议字符串 -> 远端端口
         primary
             .then_with(|| format!("{}", a.0.protocol).cmp(&format!("{}", b.0.protocol)))
             .then_with(|| a.2.unwrap_or(0).cmp(&b.2.unwrap_or(0)))
@@ -1090,6 +1453,113 @@ fn remote_port_of(key: &StatsKey, local_ips: &[IpAddr], remote: IpAddr) -> Optio
             key.port1
         } else {
             key.port1
+        }
+    }
+}
+
+// =================== 进程聚合 / 排序 ===================
+
+/// 把所有 Row 按 ProcessInfo.pid 聚合
+fn aggregate_by_process(rows: &[Row]) -> Vec<ProcessAggregate> {
+    let mut map: HashMap<Option<u32>, ProcessAggregate> = HashMap::new();
+
+    for (_key, st, proc_info) in rows {
+        let entry = map.entry(proc_info.pid).or_default();
+        entry.pid = proc_info.pid;
+        // 名字以"任一带名字的条目"为准（同一 PID 名字应一致）
+        if entry.name.is_none() && proc_info.name.is_some() {
+            entry.name = proc_info.name.clone();
+        }
+        entry.bytes_sent += st.bytes_sent;
+        entry.bytes_received += st.bytes_received;
+        entry.packets_sent += st.packets_sent;
+        entry.packets_received += st.packets_received;
+        entry.flow_count += 1;
+
+        let secs = st.last_activity_seconds_ago();
+        if entry.flow_count == 1 || secs < entry.last_activity_seconds_ago {
+            entry.last_activity_seconds_ago = secs;
+        }
+    }
+
+    map.into_values().collect()
+}
+
+/// 进程列表排序（始终附加 PID + 名字作为稳定 tiebreaker，避免抖动）
+fn sort_process_list(list: &mut Vec<ProcessAggregate>, col: ProcSortColumn, dir: SortDir) {
+    use std::cmp::Ordering;
+
+    list.sort_by(|a, b| {
+        let primary: Ordering = match col {
+            ProcSortColumn::Pid => a.pid.unwrap_or(u32::MAX).cmp(&b.pid.unwrap_or(u32::MAX)),
+            ProcSortColumn::Name => {
+                let an = a.name.as_deref().unwrap_or("");
+                let bn = b.name.as_deref().unwrap_or("");
+                an.cmp(bn)
+            }
+            ProcSortColumn::Flows => a.flow_count.cmp(&b.flow_count),
+            ProcSortColumn::BytesSent => a.bytes_sent.cmp(&b.bytes_sent),
+            ProcSortColumn::BytesReceived => a.bytes_received.cmp(&b.bytes_received),
+            ProcSortColumn::PacketsSent => a.packets_sent.cmp(&b.packets_sent),
+            ProcSortColumn::PacketsReceived => a.packets_received.cmp(&b.packets_received),
+            ProcSortColumn::LastActivity => a
+                .last_activity_seconds_ago
+                .partial_cmp(&b.last_activity_seconds_ago)
+                .unwrap_or(Ordering::Equal),
+        };
+        let primary = match dir {
+            SortDir::Asc => primary,
+            SortDir::Desc => primary.reverse(),
+        };
+        primary
+            .then_with(|| a.pid.unwrap_or(u32::MAX).cmp(&b.pid.unwrap_or(u32::MAX)))
+            .then_with(|| {
+                a.name.as_deref().unwrap_or("").cmp(b.name.as_deref().unwrap_or(""))
+            })
+    });
+}
+
+fn proc_sort_column_label(col: ProcSortColumn) -> &'static str {
+    match col {
+        ProcSortColumn::Pid => "PID",
+        ProcSortColumn::Name => "进程名",
+        ProcSortColumn::Flows => "会话数",
+        ProcSortColumn::BytesSent => "发送字节",
+        ProcSortColumn::BytesReceived => "接收字节",
+        ProcSortColumn::PacketsSent => "发送包",
+        ProcSortColumn::PacketsReceived => "接收包",
+        ProcSortColumn::LastActivity => "最近活动",
+    }
+}
+
+fn proc_sort_header(
+    ui: &mut egui::Ui,
+    label: &str,
+    col: ProcSortColumn,
+    cur_col: &mut ProcSortColumn,
+    cur_dir: &mut SortDir,
+) {
+    let arrow = if *cur_col == col {
+        match *cur_dir {
+            SortDir::Asc => " ▲",
+            SortDir::Desc => " ▼",
+        }
+    } else {
+        ""
+    };
+    let text = format!("{}{}", label, arrow);
+    let selected = *cur_col == col;
+    if ui.selectable_label(selected, egui::RichText::new(text).strong()).clicked() {
+        if *cur_col == col {
+            *cur_dir = cur_dir.toggle();
+        } else {
+            *cur_col = col;
+            *cur_dir = match col {
+                ProcSortColumn::Pid
+                | ProcSortColumn::Name
+                | ProcSortColumn::LastActivity => SortDir::Asc,
+                _ => SortDir::Desc,
+            };
         }
     }
 }
