@@ -51,6 +51,7 @@ impl PacketCapturer {
     /// 但下一次 `start_capture_all` 会用新的列表。
     pub fn refresh_interfaces(&mut self) {
         self.interfaces = datalink::interfaces();
+        log::info!("Interfaces refreshed: {:#?}", self.interfaces);
     }
 
     /// 开始捕获数据包

@@ -5,6 +5,7 @@ pub mod dns;
 pub mod tls_sni;
 pub mod tls_reassembly;
 pub mod stun;
+pub mod known_services;
 
 pub use models::*;
 pub use capture::PacketCapturer;

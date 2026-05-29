@@ -19,3 +19,15 @@ env_logger = "0.11"
 dns-lookup = "2"
 # 主机名缓存使用 DashMap（与 netmon-core 同一个）
 dashmap = "6"
+# 网卡诊断：直接调 pnet 的接口枚举（与 netmon-core 共用）
+pnet = "0.35"
+
+[target.'cfg(windows)'.dependencies]
+# 网卡诊断需要直接调 IP Helper API 看 pnet 过滤掉的接口
+# IP_ADAPTER_ADDRESSES_LH 由 IpHelper + Ndis + WinSock 三个 feature 共同 gating
+windows = { version = "0.58", features = [
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+]}

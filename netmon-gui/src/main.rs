@@ -4,9 +4,12 @@
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
 mod hostname;
+mod recent_hosts;
+mod diag;
 
 use eframe::egui;
 use hostname::HostnameResolver;
+use recent_hosts::{HostSource, RecentHostsByPid};
 use netmon_core::{
     PacketCapturer, PacketInfo, ProcessInfo, StatsCollector, StatsKey, TrafficStats,
 };
@@ -94,6 +97,8 @@ struct RemoteAggregate {
     flow_count: usize,
     /// 最近一次活跃距今的秒数
     last_activity_seconds_ago: f64,
+    /// 与该远端 IP 通讯过的所有本地进程 PID（用于业务推断 fallback）
+    pids: std::collections::HashSet<u32>,
 }
 
 /// 单个进程的聚合数据
@@ -117,6 +122,8 @@ struct AppState {
     resolver: Arc<RwLock<PlatformResolver>>,
     /// 主机名（反向 DNS）后台解析器
     hostname_resolver: HostnameResolver,
+    /// PID → 近期主机名（推断 WebRTC 业务标签用）
+    recent_hosts: Arc<RecentHostsByPid>,
     /// 所有可监控网卡（含友好标签）—— 启动后会全部并行抓包
     interfaces_info: Vec<InterfaceInfo>,
     /// 每个网卡的抓包启动结果（成功 / 失败原因）
@@ -146,6 +153,12 @@ struct AppState {
     dns_sort_col: DnsSortColumn,
     /// DNS 缓存表的排序方向
     dns_sort_dir: SortDir,
+    /// 主机列宽度（像素），用户可调
+    host_col_width: f32,
+    /// 网卡诊断弹窗是否打开
+    diag_open: bool,
+    /// 网卡诊断报告文本（点按钮时生成）
+    diag_text: String,
 }
 
 /// IP 列表可排序的列
@@ -247,6 +260,7 @@ impl AppState {
             stats_collector: Arc::new(StatsCollector::new()),
             resolver,
             hostname_resolver: HostnameResolver::new(),
+            recent_hosts: Arc::new(RecentHostsByPid::new()),
             interfaces_info,
             capture_results: Vec::new(),
             is_capturing: false,
@@ -265,6 +279,9 @@ impl AppState {
             search: String::new(),
             dns_sort_col: DnsSortColumn::Hostname,
             dns_sort_dir: SortDir::Asc,
+            host_col_width: 220.0,
+            diag_open: false,
+            diag_text: String::new(),
         }
     }
 
@@ -312,6 +329,8 @@ impl AppState {
         // Task 1：HostnameResolver 也要被抓包闭包持有，
         // 这样 DNS 响应解出来的 A/AAAA 记录可以直接 push 进去
         let host_resolver_arc = self.hostname_resolver.shareable();
+        // 方案 A：同步往 PID→近期主机名 缓冲灌数据
+        let recent_hosts_arc = self.recent_hosts.clone();
 
         if let Some(capturer) = &mut self.capturer {
             // 同时在所有有 IP 的网卡上启动抓包
@@ -338,20 +357,31 @@ impl AppState {
                     for rec in &packet_info.dns_records {
                         log::info!("[DNS] {} -> {}", rec.name, rec.ip);
                         host_resolver_arc.set_authoritative(rec.ip, rec.name.clone());
+                        if let Some(p) = pid {
+                            recent_hosts_arc.record(p, rec.name.clone(), HostSource::Dns);
+                        }
                     }
                 }
                 if !packet_info.sni_hostnames.is_empty() {
                     for rec in &packet_info.sni_hostnames {
                         log::info!("[TLS SNI] {} -> {}", rec.name, rec.ip);
                         host_resolver_arc.set_authoritative(rec.ip, rec.name.clone());
+                        if let Some(p) = pid {
+                            recent_hosts_arc.record(p, rec.name.clone(), HostSource::Sni);
+                        }
                     }
                 }
-                // STUN SOFTWARE：典型来自 WebRTC 的 SDK 名（"WeChat/8.0" / "libnice" 等）
-                // 没有真实 DNS 域名时这是最有信息量的兜底
                 if !packet_info.stun_observations.is_empty() {
                     for rec in &packet_info.stun_observations {
                         log::info!("[STUN SOFTWARE] {} -> {}", rec.name, rec.ip);
                         host_resolver_arc.set_authoritative(rec.ip, rec.name.clone());
+                        if let Some(p) = pid {
+                            recent_hosts_arc.record(
+                                p,
+                                rec.name.clone(),
+                                HostSource::StunSoftware,
+                            );
+                        }
                     }
                 }
 
@@ -552,6 +582,44 @@ fn app_proto_label(key: &StatsKey, remote_port: Option<u16>) -> String {
     format!("?{}", key.protocol)
 }
 
+/// 三级回退主机名展示：
+///   1. hostname_resolver 直接命中（DNS / SNI / STUN SOFTWARE） → 原样返回
+///   2. known_services CIDR 命中 → "Zoom *(推断)"
+///   3. recent_hosts 按 PID 推断 → "zoom.us *(推断)"
+///   都没命中 → None
+fn resolve_host_display(
+    ip: IpAddr,
+    pids: &std::collections::HashSet<u32>,
+    hostname_resolver: &HostnameResolver,
+    recent: &RecentHostsByPid,
+) -> Option<String> {
+    if let Some(n) = hostname_resolver.get(ip) {
+        return Some(n);
+    }
+    if let Some(svc) = netmon_core::known_services::lookup_service(ip) {
+        return Some(format!("{} *(推断)", svc));
+    }
+    for &pid in pids {
+        if let Some(inferred) = recent.infer_business(pid) {
+            return Some(format!("{} *(推断)", inferred));
+        }
+    }
+    None
+}
+
+/// 把字符串从左侧截断，保留右侧 max_chars 个字符，并加首字 …
+/// 比如 "very.long.subdomain.zoom.us" 在 max_chars=15 时 → "…ain.zoom.us *(推断)"
+/// 中文按 1 字符算（不完美但够用）
+fn fit_text_keep_right(s: &str, max_chars: usize) -> String {
+    let n = s.chars().count();
+    if n <= max_chars || max_chars == 0 {
+        return s.to_string();
+    }
+    let skip = n - max_chars + 1; // +1 给前导 …
+    let tail: String = s.chars().skip(skip).collect();
+    format!("…{}", tail)
+}
+
 /// 字节数 -> 人类可读
 fn format_bytes(bytes: u64) -> String {
     const K: f64 = 1024.0;
@@ -575,7 +643,7 @@ fn aggregate_by_remote(
 ) -> Vec<(IpAddr, RemoteAggregate)> {
     let mut map: HashMap<IpAddr, RemoteAggregate> = HashMap::new();
 
-    for (key, st, _) in rows {
+    for (key, st, info) in rows {
         if classify_pair(key.ip1, key.ip2) != cast_filter {
             continue;
         }
@@ -586,6 +654,9 @@ fn aggregate_by_remote(
         entry.packets_sent += st.packets_sent;
         entry.packets_received += st.packets_received;
         entry.flow_count += 1;
+        if let Some(p) = info.pid {
+            entry.pids.insert(p);
+        }
 
         let secs = st.last_activity_seconds_ago();
         if entry.flow_count == 1 || secs < entry.last_activity_seconds_ago {
@@ -825,6 +896,12 @@ impl eframe::App for NetMonApp {
                     refresh_resp.on_hover_text("先停止抓包再刷新网卡");
                 }
 
+                // 网卡诊断按钮：随时可点（不影响抓包）
+                if ui.button("🔧 诊断网卡").clicked() {
+                    self.state.diag_text = diag::full_diagnostic_text();
+                    self.state.diag_open = true;
+                }
+
                 if ui.button("清空统计").clicked() {
                     self.state.stats_collector.clear();
                     self.state.view = match self.state.top_mode {
@@ -915,6 +992,15 @@ impl eframe::App for NetMonApp {
                 if !self.state.search.is_empty() && ui.button("✕").clicked() {
                     self.state.search.clear();
                 }
+
+                ui.add_space(20.0);
+                ui.label("主机列宽:");
+                ui.add(
+                    egui::DragValue::new(&mut self.state.host_col_width)
+                        .range(80.0..=480.0)
+                        .speed(2.0)
+                        .suffix(" px"),
+                );
             });
 
             ui.separator();
@@ -933,7 +1019,63 @@ impl eframe::App for NetMonApp {
             }
         });
 
+        // 网卡诊断弹窗 —— 独立浮动窗口，可拖动 / 关闭
+        self.render_diag_window(ctx);
+
         ctx.request_repaint_after(Duration::from_millis(500));
+    }
+}
+
+impl NetMonApp {
+    /// 渲染网卡诊断弹窗（独立浮动 egui::Window）
+    fn render_diag_window(&mut self, ctx: &egui::Context) {
+        if !self.state.diag_open {
+            return;
+        }
+        let mut open = self.state.diag_open;
+        egui::Window::new("🔧 网卡诊断")
+            .open(&mut open)
+            .default_width(760.0)
+            .default_height(540.0)
+            .resizable(true)
+            .vscroll(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("📋 复制全部").clicked() {
+                        ctx.copy_text(self.state.diag_text.clone());
+                    }
+                    if ui.button("🔄 重新诊断").clicked() {
+                        self.state.diag_text = diag::full_diagnostic_text();
+                    }
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.label(format!(
+                                "字符数 {}",
+                                self.state.diag_text.chars().count()
+                            ));
+                        },
+                    );
+                });
+                ui.separator();
+                ui.label(
+                    "若 A 机能看到、B 机看不到某张网卡：\
+                     在两边都点 📋 复制全部，贴进文本对比工具，\
+                     找出 B 机缺失的接口名/索引，再看上下两段说明。",
+                );
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&self.state.diag_text).monospace(),
+                            )
+                            .selectable(true),
+                        );
+                    });
+            });
+        self.state.diag_open = open;
     }
 }
 
@@ -1013,11 +1155,16 @@ impl NetMonApp {
             return;
         }
 
-        // 给每行附加主机名（异步：拿不到时为 None，下次重绘再看）
+        // 给每行附加主机名（三级回退：DNS/SNI/STUN 直接 > known_services CIDR > PID 推断）
         let mut with_host: Vec<IpRow> = aggregated
             .into_iter()
             .map(|(ip, agg)| {
-                let host = self.state.hostname_resolver.get(ip);
+                let host = resolve_host_display(
+                    ip,
+                    &agg.pids,
+                    &self.state.hostname_resolver,
+                    &self.state.recent_hosts,
+                );
                 (ip, host, agg)
             })
             .collect();
@@ -1084,9 +1231,15 @@ impl NetMonApp {
                     .spacing([12.0, 6.0])
                     .min_col_width(80.0)
                     .show(ui, |ui| {
-                        // 新增：主机列（首列）
-                        sort_header(ui, "主机", SortColumn::Host,
-                            &mut self.state.sort_col, &mut self.state.sort_dir);
+                        // 主机列（首列） —— 表头自身用同样的固定宽度，
+                        // 这样 Grid 不会按"最长主机名"自动撑开。
+                        let host_w = self.state.host_col_width;
+                        ui.scope(|ui| {
+                            ui.set_min_width(host_w);
+                            ui.set_max_width(host_w);
+                            sort_header(ui, "主机", SortColumn::Host,
+                                &mut self.state.sort_col, &mut self.state.sort_dir);
+                        });
                         sort_header(ui, "远端 IP", SortColumn::RemoteIp,
                             &mut self.state.sort_col, &mut self.state.sort_dir);
                         sort_header(ui, "会话数", SortColumn::Flows,
@@ -1104,9 +1257,23 @@ impl NetMonApp {
                         ui.strong("操作");
                         ui.end_row();
 
+                        let host_w = self.state.host_col_width;
+                        // 字号 ~12px，半角字符 ~7px。给个保守估计避免裁过头。
+                        let max_chars = ((host_w / 7.0) as usize).max(8);
                         for (remote, host, agg) in rows {
-                            // 主机：未解析显示 "..."；解析失败显示 "-"
-                            ui.label(host.as_deref().unwrap_or("…"));
+                            // 主机：固定宽度 + 右对齐 + 长字串左截断 (保留右侧域名核心)
+                            let text = host.as_deref().unwrap_or("…");
+                            let display = fit_text_keep_right(text, max_chars);
+                            ui.scope(|ui| {
+                                ui.set_min_width(host_w);
+                                ui.set_max_width(host_w);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(egui::Label::new(display).truncate());
+                                    },
+                                );
+                            });
                             ui.label(format!("{}", remote));
                             ui.label(format!("{}", agg.flow_count));
                             ui.label(format_bytes(agg.bytes_sent));

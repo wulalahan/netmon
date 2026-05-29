@@ -11,6 +11,8 @@ libc = "0.2"
 dashmap = "6.0"
 thiserror = "1.0"
 log = "0.4"
+# CIDR 匹配（known_services 用，支持 v4 / v6）
+ipnet = "2"
 
 [target.'cfg(windows)'.dependencies]
 # Windows平台需要链接Packet和wpcap库（通过build.rs配置）
