@@ -100,6 +100,8 @@ struct RemoteAggregate {
     last_activity_seconds_ago: f64,
     /// 与该远端 IP 通讯过的所有本地进程 PID（用于业务推断 fallback）
     pids: std::collections::HashSet<u32>,
+    /// 该远端 IP 出现过的全部网卡（raw 名）—— 用于 UI "网卡" 列显示
+    interfaces: std::collections::BTreeSet<String>,
 }
 
 /// 单个进程的聚合数据
@@ -113,6 +115,8 @@ struct ProcessAggregate {
     packets_received: u64,
     flow_count: usize,
     last_activity_seconds_ago: f64,
+    /// 该进程出现过的全部网卡（raw 名）—— 用于 UI "网卡" 列显示
+    interfaces: std::collections::BTreeSet<String>,
 }
 
 /// 应用程序状态
@@ -437,6 +441,50 @@ impl AppState {
     }
 }
 
+/// 给表格里用的"网卡短名"：取 InterfaceInfo.label 里 " [" 之前的部分
+/// （即剥掉 IP 段，只留友好名/描述）；找不到映射则返回原始名。
+fn iface_short_label(state: &AppState, raw_name: &str) -> String {
+    for i in &state.interfaces_info {
+        if i.name == raw_name {
+            if let Some(idx) = i.label.find(" [") {
+                return i.label[..idx].to_string();
+            }
+            return i.label.clone();
+        }
+    }
+    raw_name.to_string()
+}
+
+/// 把网卡 raw 名集合拼成短显示串：
+///   1 个 → 该网卡短名
+///   2+ 个 → "第一个短名 +N"
+/// 鼠标 hover 时上层会把全部友好名列出来，所以这里只追求紧凑。
+fn iface_set_label(state: &AppState, set: &std::collections::BTreeSet<String>) -> String {
+    let mut it = set.iter();
+    let first = match it.next() {
+        Some(s) => iface_short_label(state, s),
+        None => return "-".to_string(),
+    };
+    let rest = set.len() - 1;
+    if rest == 0 { first } else { format!("{} +{}", first, rest) }
+}
+
+/// 鼠标 hover 提示用：把网卡集合里的每张卡用换行隔开，给出完整 label（含 IP）
+fn iface_set_tooltip(state: &AppState, set: &std::collections::BTreeSet<String>) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(set.len());
+    for raw in set {
+        let mut full = raw.clone();
+        for i in &state.interfaces_info {
+            if i.name == *raw {
+                full = i.label.clone();
+                break;
+            }
+        }
+        parts.push(full);
+    }
+    parts.join("\n")
+}
+
 /// 生成网卡的友好显示标签：友好名 + IP 列表
 fn pretty_interface_label(name: &str, description: &str, ips: &[IpAddr]) -> String {
     let base = if !description.is_empty() && description != name {
@@ -688,6 +736,7 @@ fn aggregate_by_remote(
         if let Some(p) = info.pid {
             entry.pids.insert(p);
         }
+        entry.interfaces.insert(key.interface.clone());
 
         let secs = st.last_activity_seconds_ago();
         if entry.flow_count == 1 || secs < entry.last_activity_seconds_ago {
@@ -796,6 +845,31 @@ fn draw_pie_chart(ui: &mut egui::Ui, size: f32, values: &[(String, u64, egui::Co
     let center = rect.center();
     let radius = size * 0.45;
     let painter = ui.painter_at(rect);
+
+    // 100% 单一分片的特例：直接画一个填充圆 + 描边
+    // —— 不走 closed-polygon 路径，避免起止点重合时
+    // tessellator 把闭合边（最后一点 → center）当成跨过圆心的"辐条"，
+    // 导致填充色越过圆边界向外溢出。
+    let nonzero = values.iter().filter(|(_, v, _)| *v > 0).count();
+    if nonzero <= 1 {
+        if let Some((_label, value, color)) = values.iter().find(|(_, v, _)| *v > 0) {
+            painter.circle_filled(center, radius, *color);
+            painter.circle_stroke(
+                center,
+                radius,
+                egui::Stroke::new(1.0, egui::Color32::from_gray(40)),
+            );
+            let frac = *value as f32 / total as f32;
+            painter.text(
+                center,
+                egui::Align2::CENTER_CENTER,
+                format!("{:.1}%", frac * 100.0),
+                egui::FontId::proportional(12.0),
+                egui::Color32::WHITE,
+            );
+        }
+        return;
+    }
 
     let mut start_angle = -std::f32::consts::FRAC_PI_2;
     let segments_per_slice = 64;
@@ -1298,6 +1372,7 @@ impl NetMonApp {
                         });
                         sort_header(ui, "远端 IP", SortColumn::RemoteIp,
                             &mut self.state.sort_col, &mut self.state.sort_dir);
+                        ui.strong("网卡");
                         sort_header(ui, "会话数", SortColumn::Flows,
                             &mut self.state.sort_col, &mut self.state.sort_dir);
                         sort_header(ui, "发送", SortColumn::BytesSent,
@@ -1331,6 +1406,9 @@ impl NetMonApp {
                                 );
                             });
                             ui.label(format!("{}", remote));
+                            let iface_text = iface_set_label(&self.state, &agg.interfaces);
+                            let iface_tip = iface_set_tooltip(&self.state, &agg.interfaces);
+                            ui.label(iface_text).on_hover_text(iface_tip);
                             ui.label(format!("{}", agg.flow_count));
                             ui.label(format_bytes(agg.bytes_sent));
                             ui.label(format_bytes(agg.bytes_received));
@@ -1481,6 +1559,7 @@ impl NetMonApp {
                 .striped(true)
                 .spacing([10.0, 5.0])
                 .show(ui, |ui| {
+                    ui.strong("网卡");
                     detail_sort_header(ui, "协议", DetailSortColumn::Protocol,
                         &mut self.state.detail_sort_col, &mut self.state.detail_sort_dir);
                     detail_sort_header(ui, "应用协议", DetailSortColumn::AppProtocol,
@@ -1502,6 +1581,8 @@ impl NetMonApp {
                     ui.end_row();
 
                     for (key, s, port, proc_info) in &detail_rows {
+                        let iface_short = iface_short_label(&self.state, &key.interface);
+                        ui.label(iface_short).on_hover_text(&key.interface);
                         ui.label(format!("{}", key.protocol));
                         // OTHER 时展示 "?端口/L4"，方便后续查漏补缺
                         ui.label(app_proto_label(key, *port));
@@ -1599,6 +1680,7 @@ impl NetMonApp {
                         &mut self.state.proc_sort_col, &mut self.state.proc_sort_dir);
                     proc_sort_header(ui, "进程名", ProcSortColumn::Name,
                         &mut self.state.proc_sort_col, &mut self.state.proc_sort_dir);
+                    ui.strong("网卡");
                     proc_sort_header(ui, "会话数", ProcSortColumn::Flows,
                         &mut self.state.proc_sort_col, &mut self.state.proc_sort_dir);
                     proc_sort_header(ui, "发送", ProcSortColumn::BytesSent,
@@ -1620,6 +1702,9 @@ impl NetMonApp {
                             None => "-".to_string(),
                         });
                         ui.label(row.name.clone().unwrap_or_else(|| "未识别".to_string()));
+                        let iface_text = iface_set_label(&self.state, &row.interfaces);
+                        let iface_tip = iface_set_tooltip(&self.state, &row.interfaces);
+                        ui.label(iface_text).on_hover_text(iface_tip);
                         ui.label(format!("{}", row.flow_count));
                         ui.label(format_bytes(row.bytes_sent));
                         ui.label(format_bytes(row.bytes_received));
@@ -1766,6 +1851,7 @@ impl NetMonApp {
                 .striped(true)
                 .spacing([10.0, 5.0])
                 .show(ui, |ui| {
+                    ui.strong("网卡");
                     detail_sort_header(ui, "协议", DetailSortColumn::Protocol,
                         &mut self.state.detail_sort_col, &mut self.state.detail_sort_dir);
                     detail_sort_header(ui, "应用协议", DetailSortColumn::AppProtocol,
@@ -1786,6 +1872,8 @@ impl NetMonApp {
                     ui.end_row();
 
                     for (key, s, port, _proc) in &detail_rows {
+                        let iface_short = iface_short_label(&self.state, &key.interface);
+                        ui.label(iface_short).on_hover_text(&key.interface);
                         ui.label(format!("{}", key.protocol));
                         ui.label(app_proto_label(key, *port));
                         ui.label(match port {
@@ -2084,7 +2172,7 @@ fn remote_port_of(key: &StatsKey, local_ips: &[IpAddr], remote: IpAddr) -> Optio
 fn aggregate_by_process(rows: &[Row]) -> Vec<ProcessAggregate> {
     let mut map: HashMap<Option<u32>, ProcessAggregate> = HashMap::new();
 
-    for (_key, st, proc_info) in rows {
+    for (key, st, proc_info) in rows {
         let entry = map.entry(proc_info.pid).or_default();
         entry.pid = proc_info.pid;
         // 名字以"任一带名字的条目"为准（同一 PID 名字应一致）
@@ -2096,6 +2184,7 @@ fn aggregate_by_process(rows: &[Row]) -> Vec<ProcessAggregate> {
         entry.packets_sent += st.packets_sent;
         entry.packets_received += st.packets_received;
         entry.flow_count += 1;
+        entry.interfaces.insert(key.interface.clone());
 
         let secs = st.last_activity_seconds_ago();
         if entry.flow_count == 1 || secs < entry.last_activity_seconds_ago {
