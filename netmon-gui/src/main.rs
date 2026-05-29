@@ -18,8 +18,9 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 一行原始数据：归一化的 StatsKey + 流量计数 + 进程信息
 type Row = (StatsKey, TrafficStats, ProcessInfo);
@@ -120,6 +121,8 @@ struct AppState {
     stats_collector: Arc<StatsCollector>,
     /// 解析器用 RwLock：抓包线程读并发，后台刷新线程写独占
     resolver: Arc<RwLock<PlatformResolver>>,
+    /// 与 resolver 后台线程共享的"是否在抓包"标志（用于 CPU 节流）
+    capturing_flag: Arc<AtomicBool>,
     /// 主机名（反向 DNS）后台解析器
     hostname_resolver: HostnameResolver,
     /// PID → 近期主机名（推断 WebRTC 业务标签用）
@@ -159,6 +162,9 @@ struct AppState {
     diag_open: bool,
     /// 网卡诊断报告文本（点按钮时生成）
     diag_text: String,
+    /// 上一次拉取的统计列表（Arc 包装，60Hz 重绘下只增减引用计数）+ 拉取时间。
+    /// 避免每帧都从 DashMap 整库 clone（大流量场景这是 UI 侧主要 CPU 开销）。
+    cached_stats: Option<(Arc<Vec<Row>>, Instant)>,
 }
 
 /// IP 列表可排序的列
@@ -241,14 +247,30 @@ impl AppState {
 
         let resolver = Arc::new(RwLock::new(PlatformResolver::new()));
 
-        // resolver 刷新放后台线程，独立于 GUI 帧率（每 250ms）：
-        // - RwLock：多张网卡的抓包线程都用 read() 并发查询，互不阻塞；
-        //   只有 refresh 才用 write() 独占（5-50ms）
-        // - 短连接（>= 250ms）能赶上一次刷新窗口
+        // 共享的"抓包中"标志，让 resolver 刷新线程在停止抓包时停转 ——
+        // 否则 refresh_processes() + 4 张 IpHelper 表查询每 250ms 跑一次
+        // 占用 idle 时段大量 CPU
+        let capturing_flag = Arc::new(AtomicBool::new(false));
+
+        // resolver 刷新线程：
+        // - 抓包中：每 250ms 刷新一次，让 PID 缓存跟上短连接
+        // - 未抓包：每 5s 醒来检查一次；并且即便醒了也跳过 refresh
+        //   这样 CPU 占用从 ~10% 掉到接近 0
         {
             let resolver = resolver.clone();
+            let cap_flag = capturing_flag.clone();
             std::thread::spawn(move || loop {
-                std::thread::sleep(Duration::from_millis(250));
+                let active = cap_flag.load(Ordering::Relaxed);
+                let interval = if active {
+                    Duration::from_millis(250)
+                } else {
+                    Duration::from_secs(5)
+                };
+                std::thread::sleep(interval);
+                // 再次检查：在睡眠期间状态可能变化
+                if !cap_flag.load(Ordering::Relaxed) {
+                    continue;
+                }
                 if let Ok(mut r) = resolver.write() {
                     r.refresh();
                 }
@@ -259,6 +281,7 @@ impl AppState {
             capturer: Some(capturer),
             stats_collector: Arc::new(StatsCollector::new()),
             resolver,
+            capturing_flag,
             hostname_resolver: HostnameResolver::new(),
             recent_hosts: Arc::new(RecentHostsByPid::new()),
             interfaces_info,
@@ -282,6 +305,7 @@ impl AppState {
             host_col_width: 220.0,
             diag_open: false,
             diag_text: String::new(),
+            cached_stats: None,
         }
     }
 
@@ -353,9 +377,12 @@ impl AppState {
                 //   - TLS ClientHello SNI 扩展
                 // 每条都打印一行 info 日志，方便从终端 / cargo run 时直接看到。
                 // UI 上的 "主机名缓存" tab 是常见观察渠道（release 子系统隐藏控制台）。
+                // 注意：DNS / SNI / STUN 日志统一是 **debug** 级，
+                // 因为在繁忙网络下每包都打 info 会让 stderr 写满 + 占用 ~几 % CPU。
+                // 想看可以 `RUST_LOG=netmon=debug` 启动；UI 的"主机名缓存"页一直可见。
                 if !packet_info.dns_records.is_empty() {
                     for rec in &packet_info.dns_records {
-                        log::info!("[DNS] {} -> {}", rec.name, rec.ip);
+                        log::debug!("[DNS] {} -> {}", rec.name, rec.ip);
                         host_resolver_arc.set_authoritative(rec.ip, rec.name.clone());
                         if let Some(p) = pid {
                             recent_hosts_arc.record(p, rec.name.clone(), HostSource::Dns);
@@ -364,7 +391,7 @@ impl AppState {
                 }
                 if !packet_info.sni_hostnames.is_empty() {
                     for rec in &packet_info.sni_hostnames {
-                        log::info!("[TLS SNI] {} -> {}", rec.name, rec.ip);
+                        log::debug!("[TLS SNI] {} -> {}", rec.name, rec.ip);
                         host_resolver_arc.set_authoritative(rec.ip, rec.name.clone());
                         if let Some(p) = pid {
                             recent_hosts_arc.record(p, rec.name.clone(), HostSource::Sni);
@@ -373,7 +400,7 @@ impl AppState {
                 }
                 if !packet_info.stun_observations.is_empty() {
                     for rec in &packet_info.stun_observations {
-                        log::info!("[STUN SOFTWARE] {} -> {}", rec.name, rec.ip);
+                        log::debug!("[STUN SOFTWARE] {} -> {}", rec.name, rec.ip);
                         host_resolver_arc.set_authoritative(rec.ip, rec.name.clone());
                         if let Some(p) = pid {
                             recent_hosts_arc.record(
@@ -393,6 +420,8 @@ impl AppState {
             self.capture_results = results;
             if ok > 0 {
                 self.is_capturing = true;
+                // 通知后台 resolver 线程：现在开始 250ms 高频刷新
+                self.capturing_flag.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -401,6 +430,8 @@ impl AppState {
         if let Some(capturer) = &mut self.capturer {
             capturer.stop();
             self.is_capturing = false;
+            // 通知后台 resolver 线程：可以休眠了，省 CPU
+            self.capturing_flag.store(false, Ordering::Relaxed);
             log::info!("Stopped capturing");
         }
     }
@@ -513,8 +544,8 @@ pub struct NetMonApp {
 
 impl NetMonApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        // 默认到 info 级，让 "DNS 嗅探：xxx -> yyy" 这类日志在终端启动时直接可见
-        // (RUST_LOG 环境变量仍可覆盖)
+        // info 级看启动/停止抓包等状态事件；
+        // DNS/SNI/STUN 是 debug 级（每包一条会拖性能），需要看时 RUST_LOG=netmon=debug
         env_logger::Builder::from_env(
             env_logger::Env::default().default_filter_or("info"),
         )
@@ -1005,15 +1036,31 @@ impl eframe::App for NetMonApp {
 
             ui.separator();
 
-            // 统一取 (StatsKey, TrafficStats, ProcessInfo)，下游全部用这套数据
-            let all_stats = self.state.stats_collector.get_all_with_process();
+            // 统一取统计列表。节流 400ms：60Hz 重绘下避免每帧从 DashMap 整库
+            // clone（大流量时是 UI 主要 CPU 开销）。用 Arc 让"复用上次结果"
+            // 只是一次原子引用计数 +1，几乎零开销
+            const STATS_CACHE_MS: u128 = 400;
+            let rows_arc: Arc<Vec<Row>> = {
+                let need_refresh = self
+                    .state
+                    .cached_stats
+                    .as_ref()
+                    .map_or(true, |(_, t)| t.elapsed().as_millis() > STATS_CACHE_MS);
+                if need_refresh {
+                    let arc = Arc::new(self.state.stats_collector.get_all_with_process());
+                    self.state.cached_stats = Some((arc.clone(), Instant::now()));
+                    arc
+                } else {
+                    self.state.cached_stats.as_ref().unwrap().0.clone()
+                }
+            };
 
             match self.state.view.clone() {
-                View::IpList => self.render_ip_list(ui, &all_stats),
-                View::IpDetail { remote } => self.render_detail(ui, &all_stats, remote),
-                View::ProcessList => self.render_process_list(ui, &all_stats),
+                View::IpList => self.render_ip_list(ui, &rows_arc),
+                View::IpDetail { remote } => self.render_detail(ui, &rows_arc, remote),
+                View::ProcessList => self.render_process_list(ui, &rows_arc),
                 View::ProcessDetail { pid, name } => {
-                    self.render_process_detail(ui, &all_stats, pid, name.as_deref())
+                    self.render_process_detail(ui, &rows_arc, pid, name.as_deref())
                 }
                 View::DnsCache => self.render_dns_cache(ui),
             }
@@ -1022,7 +1069,16 @@ impl eframe::App for NetMonApp {
         // 网卡诊断弹窗 —— 独立浮动窗口，可拖动 / 关闭
         self.render_diag_window(ctx);
 
-        ctx.request_repaint_after(Duration::from_millis(500));
+        // 自适应 repaint 节奏：
+        // - 抓包中：500ms（与统计聚合节流 400ms 接近，UI 不掉帧）
+        // - 未抓包：1500ms（用户基本只在查看历史，少跑 ~3 倍）
+        // 用户交互（鼠标 / 键盘）会立刻触发 repaint，不受此节奏影响
+        let repaint_after = if self.state.is_capturing {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(1500)
+        };
+        ctx.request_repaint_after(repaint_after);
     }
 }
 
