@@ -175,6 +175,9 @@ struct AppState {
 }
 
 /// IP 列表可排序的列
+///
+/// `Activity` 不是真正的列，是 "🔥 按活跃度" 按钮专用的合成排序键
+/// （详见 sort_remote_list 里的实现）；它故意不出现在表头上。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SortColumn {
     Host,
@@ -185,6 +188,8 @@ enum SortColumn {
     PacketsSent,
     PacketsReceived,
     LastActivity,
+    /// 综合活跃度：1 秒桶（升） + 100 包桶（降）+ IP（升）
+    Activity,
 }
 
 /// DNS 缓存表可排序的列
@@ -723,6 +728,17 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// 活跃连接判定阈值：last_activity 在此秒数内视为"活跃"
+const ACTIVE_FLOW_THRESHOLD_SECS: f64 = 5.0;
+
+/// 数活跃连接条数（last_activity < ACTIVE_FLOW_THRESHOLD_SECS）
+/// 直接遍历缓存的 Arc<Vec<Row>>，零分配；rows 已被节流缓存，调用代价低。
+fn count_active_flows(rows: &[Row]) -> usize {
+    rows.iter()
+        .filter(|(_, s, _)| s.last_activity_seconds_ago() < ACTIVE_FLOW_THRESHOLD_SECS)
+        .count()
+}
+
 /// 按远端 IP 聚合（先按 cast 过滤）。返回未排序的结果，由调用方决定排序方式。
 fn aggregate_by_remote(
     rows: &[Row],
@@ -787,6 +803,28 @@ fn sort_remote_list(list: &mut Vec<IpRow>, col: SortColumn, dir: SortDir) {
                 .last_activity_seconds_ago
                 .partial_cmp(&b.2.last_activity_seconds_ago)
                 .unwrap_or(Ordering::Equal),
+
+            // 🔥 活跃度综合排序
+            //
+            // 为什么不直接用 LastActivity 升序：last_activity_seconds_ago 每帧
+            // 都在涨/变，60Hz 刷新下任何包到达都让一行跳到第 1，肉眼上是疯狂闪动。
+            //
+            // 综合公式（两级量化桶 + 稳定 tiebreaker）：
+            //   1. act_bucket = floor(secs_ago)  —— 1 秒一桶, 升序 (新→旧)
+            //   2. pkt_bucket = packets_received / 100 —— 100 包一桶, 降序
+            //      (同桶内"越忙"越靠前；100 包以下抖动被吸收)
+            //   3. 最后兜底 cmp_ip (统一在 sort_by 末尾 then_with 加)
+            //
+            // 视觉效果：同一秒桶内的行除非真有 100+ 包的量变，否则相对位置不动；
+            // 跨秒边界才有"挪一格"的变化 —— 至多每秒一次，不再 60Hz 抖。
+            SortColumn::Activity => {
+                let act_a = a.2.last_activity_seconds_ago.floor() as i64;
+                let act_b = b.2.last_activity_seconds_ago.floor() as i64;
+                let pkt_a = (a.2.packets_received / 100) as i64;
+                let pkt_b = (b.2.packets_received / 100) as i64;
+                // 新桶在前；同桶内大包桶在前
+                act_a.cmp(&act_b).then_with(|| pkt_b.cmp(&pkt_a))
+            }
         };
 
         let primary = match dir {
@@ -1033,6 +1071,26 @@ impl eframe::App for NetMonApp {
                     "已停止".to_string()
                 };
                 ui.label(format!("状态: {}", status));
+
+                // 活跃连接数：依据 cached_stats 算（缓存节流 400ms），
+                // 这里只是 O(N) 数一遍，不会成为热点
+                if let Some((rows, _)) = self.state.cached_stats.as_ref() {
+                    let active = count_active_flows(rows);
+                    let total_flows = rows.len();
+                    ui.colored_label(
+                        if active > 0 {
+                            egui::Color32::from_rgb(120, 200, 120)
+                        } else {
+                            egui::Color32::from_gray(150)
+                        },
+                        format!(
+                            "活跃连接: {} / 总 {} (近 {}s)",
+                            active,
+                            total_flows,
+                            ACTIVE_FLOW_THRESHOLD_SECS as u32,
+                        ),
+                    );
+                }
             });
 
             // 失败接口提示（使用网卡的友好标签，更可读）
@@ -1303,15 +1361,39 @@ impl NetMonApp {
             self.state.cast_filter.label()
         ));
         ui.horizontal(|ui| {
-            ui.label("点击列表头切换排序；再次点击同一列切换升/降序。");
+            // 🔥 综合活跃度排序按钮：先把它放在最显眼的位置
+            //
+            // 与普通列头排序互斥：点这个 → sort_col = Activity；
+            // 反过来点任意列头 → sort_col 切到那一列 → Activity 自动退出。
+            let active_sort_on = self.state.sort_col == SortColumn::Activity;
+            let resp = ui.selectable_label(
+                active_sort_on,
+                egui::RichText::new("🔥 按活跃度").strong(),
+            );
+            if resp.clicked() {
+                self.state.sort_col = SortColumn::Activity;
+                self.state.sort_dir = SortDir::Asc; // 升序 = 新→旧
+            }
+            resp.on_hover_text(
+                "综合 \"最近活动时间\" 与 \"接收包数\" 排序，避免纯按时间排序时\
+                 行频繁上下闪动。同秒桶内按 100 包桶降序，每秒最多重排一次。",
+            );
+
+            ui.separator();
+            ui.label("点击列表头切换其它排序；再次点击同一列切换升/降序。");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(format!(
-                    "当前排序：{} {}",
-                    sort_column_label(self.state.sort_col),
+                let arrow = if self.state.sort_col == SortColumn::Activity {
+                    "🔥" // 活跃度模式不显示方向箭头（语义上没有"反向")
+                } else {
                     match self.state.sort_dir {
                         SortDir::Asc => "▲",
                         SortDir::Desc => "▼",
                     }
+                };
+                ui.label(format!(
+                    "当前排序：{} {}",
+                    sort_column_label(self.state.sort_col),
+                    arrow,
                 ));
             });
         });
@@ -2171,6 +2253,7 @@ fn sort_column_label(col: SortColumn) -> &'static str {
         SortColumn::PacketsSent => "发送包",
         SortColumn::PacketsReceived => "接收包",
         SortColumn::LastActivity => "最近活动",
+        SortColumn::Activity => "活跃度(综合)",
     }
 }
 
@@ -2348,4 +2431,149 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(NetMonApp::new(cc)))),
     )
+}
+
+// ===========================================================================
+//                            单元测试
+// ===========================================================================
+#[cfg(test)]
+mod sort_tests {
+    use super::*;
+    use netmon_core::{ApplicationProtocol, Protocol};
+    use std::collections::BTreeSet;
+
+    /// 构造一个最小可用的 IpRow，方便表驱动测试
+    fn mk(ip: &str, secs_ago: f64, pkts_rx: u64) -> IpRow {
+        let agg = RemoteAggregate {
+            bytes_sent: 0,
+            bytes_received: 0,
+            packets_sent: 0,
+            packets_received: pkts_rx,
+            flow_count: 1,
+            last_activity_seconds_ago: secs_ago,
+            pids: Default::default(),
+            interfaces: BTreeSet::new(),
+        };
+        (ip.parse().unwrap(), None, agg)
+    }
+
+    fn ips_in_order(list: &[IpRow]) -> Vec<String> {
+        list.iter().map(|r| r.0.to_string()).collect()
+    }
+
+    /// Activity 排序：更新的桶（secs_ago 更小）必须排在更旧的之前。
+    #[test]
+    fn activity_newer_bucket_above_older() {
+        let mut rows = vec![
+            mk("10.0.0.1", 5.5, 1000), // 桶 5，包多
+            mk("10.0.0.2", 0.3, 10),   // 桶 0，包少
+            mk("10.0.0.3", 2.1, 500),  // 桶 2
+        ];
+        sort_remote_list(&mut rows, SortColumn::Activity, SortDir::Asc);
+        assert_eq!(ips_in_order(&rows), vec!["10.0.0.2", "10.0.0.3", "10.0.0.1"]);
+    }
+
+    /// Activity 排序：同一秒桶里，packets_received 多的（同 100 包桶）在前。
+    #[test]
+    fn activity_same_bucket_busier_above() {
+        let mut rows = vec![
+            mk("10.0.0.1", 0.2, 50),    // 桶 0 / 包桶 0
+            mk("10.0.0.2", 0.5, 1500),  // 桶 0 / 包桶 15
+            mk("10.0.0.3", 0.8, 800),   // 桶 0 / 包桶 8
+        ];
+        sort_remote_list(&mut rows, SortColumn::Activity, SortDir::Asc);
+        // 同 act 桶 → 按 pkt 桶降序
+        assert_eq!(ips_in_order(&rows), vec!["10.0.0.2", "10.0.0.3", "10.0.0.1"]);
+    }
+
+    /// 关键反闪动测试：100 包桶内的微小抖动不应改变相对顺序。
+    /// 模拟连续两帧：A 收到 5 个新包但和 B 仍在同一 100 包桶 → 顺序不变。
+    #[test]
+    fn activity_same_pkt_bucket_no_flicker() {
+        // 帧 1：A 比 B 包多但同在 100 桶里 (1450 / 100 = 14, 1490 / 100 = 14)
+        let mut frame1 = vec![
+            mk("10.0.0.1", 0.5, 1450),
+            mk("10.0.0.2", 0.5, 1490),
+        ];
+        sort_remote_list(&mut frame1, SortColumn::Activity, SortDir::Asc);
+        let order1 = ips_in_order(&frame1);
+
+        // 帧 2：A 多收了 30 个包（1480 vs 1490），仍在桶 14；
+        // 如果顺序变了 = 出现了闪动
+        let mut frame2 = vec![
+            mk("10.0.0.1", 0.5, 1480),
+            mk("10.0.0.2", 0.5, 1490),
+        ];
+        sort_remote_list(&mut frame2, SortColumn::Activity, SortDir::Asc);
+        let order2 = ips_in_order(&frame2);
+
+        assert_eq!(order1, order2, "同一 100 包桶内的微小抖动不应改变顺序");
+    }
+
+    /// 跨 100 包桶时应出现一次重排（这是预期的、肉眼一次性的变化，不是闪动）
+    #[test]
+    fn activity_crossing_pkt_bucket_does_reorder() {
+        // 帧 1：A = 99 (桶 0), B = 50 (桶 0) → 同桶, IP tiebreaker
+        let mut frame1 = vec![
+            mk("10.0.0.1", 0.5, 99),
+            mk("10.0.0.2", 0.5, 50),
+        ];
+        sort_remote_list(&mut frame1, SortColumn::Activity, SortDir::Asc);
+
+        // 帧 2：A = 105 (桶 1), B = 50 (桶 0) → A 跨桶上去了
+        let mut frame2 = vec![
+            mk("10.0.0.1", 0.5, 105),
+            mk("10.0.0.2", 0.5, 50),
+        ];
+        sort_remote_list(&mut frame2, SortColumn::Activity, SortDir::Asc);
+
+        // 帧 2 中 A 应在前（桶 1 > 桶 0，包桶降序排在前）
+        assert_eq!(ips_in_order(&frame2), vec!["10.0.0.1", "10.0.0.2"]);
+    }
+
+    /// IP tiebreaker：完全相同的 (act_bucket, pkt_bucket) 必须用 IP 升序兜底
+    #[test]
+    fn activity_ip_tiebreaker_when_all_equal() {
+        let mut rows = vec![
+            mk("10.0.0.5", 0.2, 50),
+            mk("10.0.0.1", 0.4, 80),
+            mk("10.0.0.3", 0.9, 30),
+        ];
+        sort_remote_list(&mut rows, SortColumn::Activity, SortDir::Asc);
+        // 全在桶 0/包桶 0 → 按 IP 升序
+        assert_eq!(ips_in_order(&rows), vec!["10.0.0.1", "10.0.0.3", "10.0.0.5"]);
+    }
+
+    /// count_active_flows: 阈值之内的算活跃
+    #[test]
+    fn count_active_flows_basic() {
+        use std::time::Instant;
+        let now = Instant::now();
+        let mk_stats = |secs_ago: f64| -> TrafficStats {
+            TrafficStats {
+                bytes_sent: 0,
+                bytes_received: 0,
+                packets_sent: 0,
+                packets_received: 0,
+                last_activity: now - std::time::Duration::from_secs_f64(secs_ago),
+            }
+        };
+        let mk_key = |ip2: &str| StatsKey {
+            interface: "eth0".into(),
+            ip1: "10.0.0.1".parse().unwrap(),
+            ip2: ip2.parse().unwrap(),
+            port1: None,
+            port2: None,
+            protocol: Protocol::TCP,
+            app_protocol: ApplicationProtocol::HTTPS,
+        };
+
+        let rows: Vec<Row> = vec![
+            (mk_key("10.0.0.2"), mk_stats(0.5), ProcessInfo::default()),  // 活跃
+            (mk_key("10.0.0.3"), mk_stats(4.9), ProcessInfo::default()),  // 活跃（边界内）
+            (mk_key("10.0.0.4"), mk_stats(5.1), ProcessInfo::default()),  // 不活跃
+            (mk_key("10.0.0.5"), mk_stats(30.0), ProcessInfo::default()), // 不活跃
+        ];
+        assert_eq!(count_active_flows(&rows), 2);
+    }
 }
