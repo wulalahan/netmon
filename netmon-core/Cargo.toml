@@ -16,3 +16,11 @@ ipnet = "2"
 
 [target.'cfg(windows)'.dependencies]
 # Windows平台需要链接Packet和wpcap库（通过build.rs配置）
+# iface_status 模块用 Win32 GetAdaptersAddresses 拿真实 OperStatus
+# （pnet 的 is_up() 在 Windows 上不可信）
+windows = { version = "0.58", features = [
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+]}

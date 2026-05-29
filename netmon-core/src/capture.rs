@@ -1,3 +1,4 @@
+use dashmap::DashMap;
 use pnet::datalink::{self, Channel::Ethernet, NetworkInterface};
 use pnet::packet::{
     arp::ArpPacket,
@@ -11,13 +12,83 @@ use pnet::packet::{
     icmpv6::Icmpv6Packet,
     Packet,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::models::*;
 use crate::tls_reassembly::TlsReassembler;
+
+/// 单张网卡的抓包计数（用户态视角，类似 `pcap_stats` 但有取舍）
+///
+/// pnet 的 datalink::channel 不暴露底层 `pcap_t*`，所以我们没法直接调
+/// Npcap 的 `pcap_stats(received, dropped, if_dropped)`。退而求其次，
+/// 我们在收到每个包时自己累加，得到 **"成功送到用户态的包数"**。
+///
+/// 跟 Wireshark 同一时间窗口的捕获总数对比即可推断驱动级丢包：
+///   user_received ≈ wireshark_total  → 内核环没溢出
+///   user_received <  wireshark_total → 内核环还在丢，需继续加大 buffer
+#[derive(Debug)]
+pub struct IfaceStats {
+    /// rx.next() 成功返回的次数（即 Npcap 已把这一帧交给我们）
+    pub received: AtomicU64,
+    /// parse_packet 返回 Some 的次数（解码成功，进了统计聚合）
+    pub parsed_ok: AtomicU64,
+    /// 该网卡开始抓包的时间，用于算 pps
+    pub started_at: Instant,
+}
+
+impl IfaceStats {
+    fn new() -> Self {
+        Self {
+            received: AtomicU64::new(0),
+            parsed_ok: AtomicU64::new(0),
+            started_at: Instant::now(),
+        }
+    }
+}
+
+/// 抓包统计的快照，给 UI 展示用（避免持有 atomic 引用）
+#[derive(Debug, Clone, Copy)]
+pub struct IfaceStatsSnapshot {
+    pub received: u64,
+    pub parsed_ok: u64,
+    pub elapsed: Duration,
+}
+
+impl IfaceStatsSnapshot {
+    /// 实时收包速率（pps）
+    pub fn pps(&self) -> f64 {
+        let s = self.elapsed.as_secs_f64();
+        if s > 0.0 { self.received as f64 / s } else { 0.0 }
+    }
+}
+
+/// 抓包 channel 的统一配置。
+///
+/// 关键参数 `read_buffer_size` —— 这个值会被 pnet 透传给
+/// `pcap_set_buffer_size`（Windows 上是 Npcap 内核驱动的环缓冲）。
+///
+/// pnet 的 `Default::default()` 给的是 **4 KiB**，~3 个 MTU 包。
+/// 在 400Mbps（~3.3万 pps）的突发流量下，环缓冲几十微秒就会被写满，
+/// Npcap 直接在驱动里 drop 包 —— 我们的用户态线程根本看不到，所以
+/// "CPU 不高 + 统计数偏少" 同时出现。
+///
+/// 16 MiB 是 Wireshark / dumpcap 的默认值，也是 Npcap 单实例推荐上限；
+/// 4 张卡同时跑也就 64 MiB 内核内存，可接受。
+///
+/// `read_timeout` 决定的是"内核多久把已有的包批量交给用户态"：调小
+/// 一点（100ms）能减小 UI 滞后，对吞吐没有副作用。
+fn capture_config() -> datalink::Config {
+    datalink::Config {
+        read_timeout: Some(Duration::from_millis(100)),
+        write_timeout: None,
+        read_buffer_size: 16 * 1024 * 1024,   // 16 MiB Npcap 内核环 (vs 默认 4 KiB)
+        write_buffer_size: 4 * 1024 * 1024,
+        ..Default::default()
+    }
+}
 
 /// 数据包捕获器
 pub struct PacketCapturer {
@@ -25,6 +96,8 @@ pub struct PacketCapturer {
     running: Arc<AtomicBool>,
     /// TLS ClientHello 跨段重组器，所有抓包线程共享
     tls_reasm: Arc<TlsReassembler>,
+    /// 每张网卡的抓包计数，UI 可随时拿快照
+    iface_stats: Arc<DashMap<String, Arc<IfaceStats>>>,
 }
 
 impl PacketCapturer {
@@ -38,6 +111,16 @@ impl PacketCapturer {
             interfaces,
             running: Arc::new(AtomicBool::new(false)),
             tls_reasm: Arc::new(TlsReassembler::new()),
+            iface_stats: Arc::new(DashMap::new()),
+        })
+    }
+
+    /// 取某张网卡的抓包计数快照（None 表示该卡未启动过抓包）
+    pub fn iface_stats(&self, name: &str) -> Option<IfaceStatsSnapshot> {
+        self.iface_stats.get(name).map(|s| IfaceStatsSnapshot {
+            received: s.received.load(Ordering::Relaxed),
+            parsed_ok: s.parsed_ok.load(Ordering::Relaxed),
+            elapsed: s.started_at.elapsed(),
         })
     }
 
@@ -69,11 +152,7 @@ impl PacketCapturer {
             .find(|i| i.name == interface_name)
             .ok_or_else(|| format!("Interface '{}' not found", interface_name))?;
 
-        let config = datalink::Config {
-            read_timeout: Some(Duration::from_secs(1)),
-            write_timeout: None,
-            ..Default::default()
-        };
+        let config = capture_config();
 
         let channel_result = datalink::channel(interface, config);
         
@@ -124,9 +203,12 @@ impl PacketCapturer {
         Ok(())
     }
 
-    /// 同时在所有"可用"网卡（含 IP 的接口）上抓包。
+    /// 同时在所有"可用"网卡（含 IP **且 is_up=true** 的接口）上抓包。
     /// 每张网卡一个独立线程，共享一个 `Arc` 包装的回调。
     /// 返回每张网卡的 (名字, 启动结果)，便于上层报告失败的接口。
+    ///
+    /// 跳过 `is_up()=false` 的卡：这些卡（Wi-Fi 关掉、网线没插、Hyper-V 桥接
+    /// 没启用等）开 channel 后基本不会出包；启动还浪费一个线程 + 内核环缓冲。
     pub fn start_capture_all<F>(&mut self, callback: F) -> Vec<(String, Result<(), String>)>
     where
         F: Fn(PacketInfo) + Send + Sync + 'static,
@@ -134,21 +216,31 @@ impl PacketCapturer {
         let callback: Arc<dyn Fn(PacketInfo) + Send + Sync> = Arc::new(callback);
         self.running.store(true, Ordering::SeqCst);
 
+        // 关键：用 crate::iface_status::is_interface_up 而非 pnet 的 is_up()。
+        // Windows 上 pnet 的 flag 填得不全，is_up() 基本永远 false；
+        // iface_status 走 Win32 GetAdaptersAddresses 的 OperStatus，是准的。
         let candidates: Vec<NetworkInterface> = self
             .interfaces
             .iter()
-            .filter(|i| !i.ips.is_empty())
+            .filter(|i| !i.ips.is_empty() && crate::iface_status::is_interface_up(i))
             .cloned()
             .collect();
 
         let mut results = Vec::with_capacity(candidates.len());
         for iface in candidates {
             let name = iface.name.clone();
+            // 为该网卡建/取统计槽位
+            let stats = self
+                .iface_stats
+                .entry(name.clone())
+                .or_insert_with(|| Arc::new(IfaceStats::new()))
+                .clone();
             let res = Self::spawn_capture_thread(
                 iface,
                 self.running.clone(),
                 callback.clone(),
                 self.tls_reasm.clone(),
+                stats,
             );
             if let Err(e) = &res {
                 log::warn!("跳过网卡 {}: {}", name, e);
@@ -165,12 +257,9 @@ impl PacketCapturer {
         running: Arc<AtomicBool>,
         callback: Arc<dyn Fn(PacketInfo) + Send + Sync>,
         tls_reasm: Arc<TlsReassembler>,
+        stats: Arc<IfaceStats>,
     ) -> Result<(), String> {
-        let config = datalink::Config {
-            read_timeout: Some(Duration::from_secs(1)),
-            write_timeout: None,
-            ..Default::default()
-        };
+        let config = capture_config();
 
         let (mut _tx, mut rx) = match datalink::channel(&interface, config) {
             Ok(Ethernet(tx, rx)) => (tx, rx),
@@ -195,9 +284,11 @@ impl PacketCapturer {
             while running.load(Ordering::SeqCst) {
                 match rx.next() {
                     Ok(packet) => {
+                        stats.received.fetch_add(1, Ordering::Relaxed);
                         if let Some(packet_info) =
                             parse_packet(packet, &cached_iface, &tls_reasm)
                         {
+                            stats.parsed_ok.fetch_add(1, Ordering::Relaxed);
                             callback(packet_info);
                         }
                     }

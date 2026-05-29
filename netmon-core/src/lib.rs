@@ -6,11 +6,13 @@ pub mod tls_sni;
 pub mod tls_reassembly;
 pub mod stun;
 pub mod known_services;
+pub mod iface_status;
 
 pub use models::*;
 pub use capture::PacketCapturer;
 pub use stats::StatsCollector;
 pub use dns::DnsRecord;
+pub use iface_status::is_interface_up;
 
 #[cfg(test)]
 mod tests {

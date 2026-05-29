@@ -34,6 +34,9 @@ struct InterfaceInfo {
     label: String,
     /// 该网卡的所有本机 IP（IPv4 + IPv6）
     ips: Vec<IpAddr>,
+    /// pnet 报告的 OperStatus 是否 Up（关掉的 Wi-Fi / 没插网线 / 禁用了的卡 = false）
+    /// 抓包侧会跳过 is_up=false 的网卡，UI 也会在列表里标注。
+    is_up: bool,
 }
 
 /// 流量传输类别：单播 / 组播 / 广播
@@ -245,6 +248,9 @@ impl AppState {
                     name: i.name.clone(),
                     label: pretty_interface_label(&i.name, &i.description, &ips),
                     ips,
+                    // 走 netmon-core::iface_status：Windows 上用 Win32 OperStatus，
+                    // 因为 pnet 在 Windows 上 is_up() 几乎一直返回 false（flag 填不全）
+                    is_up: netmon_core::is_interface_up(i),
                 }
             })
             .collect();
@@ -336,6 +342,9 @@ impl AppState {
                         name: i.name.clone(),
                         label: pretty_interface_label(&i.name, &i.description, &ips),
                         ips,
+                        // 走 netmon-core::iface_status：Windows 上用 Win32 OperStatus，
+                    // 因为 pnet 在 Windows 上 is_up() 几乎一直返回 false（flag 填不全）
+                    is_up: netmon_core::is_interface_up(i),
                     }
                 })
                 .collect();
@@ -975,7 +984,7 @@ impl eframe::App for NetMonApp {
                     .state
                     .interfaces_info
                     .iter()
-                    .filter(|i| !i.ips.is_empty())
+                    .filter(|i| !i.ips.is_empty() && i.is_up)
                     .count();
                 ui.label(format!("可监控网卡: {} 张", monitored));
 
@@ -1051,21 +1060,73 @@ impl eframe::App for NetMonApp {
                 );
             }
 
-            // 可展开的"监控的网卡"列表（友好名 + IP）
-            let monitored_labels: Vec<&str> = self
+            // 可展开的"监控的网卡"列表（友好名 + IP + 抓包计数）
+            // 同时把因 is_up=false 被跳过的网卡也列出来，避免用户误以为它在工作。
+            let has_any = self
                 .state
                 .interfaces_info
                 .iter()
-                .filter(|i| !i.ips.is_empty())
-                .map(|i| i.label.as_str())
-                .collect();
-            if !monitored_labels.is_empty() {
+                .any(|i| !i.ips.is_empty());
+            if has_any {
                 egui::CollapsingHeader::new("监控的网卡明细")
                     .id_salt("monitored_ifaces")
                     .default_open(false)
                     .show(ui, |ui| {
-                        for label in &monitored_labels {
-                            ui.label(format!("• {}", label));
+                        ui.label(
+                            egui::RichText::new(
+                                "下方数字是 \"用户态实际收到的包数\"。\
+                                 跟 Wireshark 同时间窗口对比可推断 Npcap 内核环是否还在丢包。\
+                                 注: pnet 不暴露 pcap_t 句柄，拿不到驱动级 dropped/if_dropped 计数。",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                        ui.add_space(2.0);
+
+                        // 收集快照：先复制出来，避免在循环里持有 capturer 借用
+                        let snapshots: Vec<(String, String, bool, Option<netmon_core::capture::IfaceStatsSnapshot>)> =
+                            self
+                                .state
+                                .interfaces_info
+                                .iter()
+                                .filter(|i| !i.ips.is_empty())
+                                .map(|i| {
+                                    let snap = self
+                                        .state
+                                        .capturer
+                                        .as_ref()
+                                        .and_then(|c| c.iface_stats(&i.name));
+                                    (i.name.clone(), i.label.clone(), i.is_up, snap)
+                                })
+                                .collect();
+
+                        for (_raw, label, is_up, snap) in &snapshots {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("• {}", label));
+                                if !is_up {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(160, 130, 50),
+                                        "(已禁用 / OperStatus≠Up — 已跳过抓包)",
+                                    );
+                                } else if let Some(s) = snap {
+                                    let pps = s.pps();
+                                    ui.colored_label(
+                                        egui::Color32::from_gray(180),
+                                        format!(
+                                            "收包 {} (解析 {}) · {:.0} pps · 已抓 {:.1}s",
+                                            s.received,
+                                            s.parsed_ok,
+                                            pps,
+                                            s.elapsed.as_secs_f64(),
+                                        ),
+                                    );
+                                } else {
+                                    ui.colored_label(
+                                        egui::Color32::from_gray(140),
+                                        "(尚未启动抓包)",
+                                    );
+                                }
+                            });
                         }
                     });
             }
